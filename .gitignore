@@ -1,3 +1,12 @@
 .idea/
 .DS_Store
 */.DS_Store
+.vscode
+.*.log
+*.swp
+
+# Build outputs
+/xiangqi
+xiangqi_*
+*.exe
+main

@@ -1,1612 +1,966 @@
 package app
 
 import (
+	"context"
 	"fmt"
+	"strings"
+	"time"
+
+	"github.com/CXeon/xiangqi/ai"
 	"github.com/CXeon/xiangqi/core"
-	"github.com/CXeon/xiangqi/core/chessgame"
-	"github.com/CXeon/xiangqi/core/player"
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/inpututil"
 	"github.com/hajimehoshi/ebiten/v2/text/v2"
-	"log"
+	"github.com/hajimehoshi/ebiten/v2/vector"
 )
 
-type Game struct {
-	//界面相关
-	sprites             []*Sprite
-	boardLogicZeroPoint coordinate //棋盘逻辑上的0点处于游戏界面的哪个坐标
-	gridLength          int        //棋盘格长宽所占像素
-	spriteReparation    int        //设置sprite坐标时，x,y坐标的补偿值
+const (
+	headerHeight    = 48
+	boardAreaHeight = 640
+	footerHeight    = 88
 
-	gameMsg *chessgame.GameMsg //如果不为nil，需要显示在屏幕消息区
+	ScreenWidth  = 576
+	ScreenHeight = headerHeight + boardAreaHeight + footerHeight
 
-	winner       string        //游戏胜利者记录
-	onceAgainBtn *onceAgainBtn //再来一次按钮
+	boardOriginX = 32
+	boardOriginY = headerHeight + 32
+	gridSize     = 64
+	emptyHitDist = 28
 
-	//业务逻辑相关
-	player1 player.PlayerInterface //玩家1 在棋盘下方
-	player2 player.PlayerInterface //玩家2 在棋盘上方
+	aiMinThinkDelay = 240 * time.Millisecond
+)
 
-	p1Ch chan player.Statement //玩家1的下棋意图
-	p2Ch chan player.Statement //玩家2的下棋意图
+type gameMode uint8
 
-	clickedSprite  *Sprite            //当前棋盘被选中的棋子
-	nextRoundGroup core.ChessmanGroup //下一回合应该下棋的阵营
+const (
+	modePvE gameMode = iota
+	modePvP
+)
 
-	gameCore chessgame.ChessGameInterface //游戏内核
-	coreCh   chan chessgame.GameMsg       //管道接收内核返回的消息
-
+type aiMoveResult struct {
+	gen  uint64
+	move core.Move
+	err  error
 }
 
-func NewGame() *Game {
+// Game 是应用层 UI 控制器，完全以 core.Game 为唯一数据源驱动渲染，
+// 并通过独立的 ai.Engine 在后台异步计算电脑落子。
+type Game struct {
+	engine *core.Game
+	assets *Assets
 
-	var p1, p2 player.PlayerInterface
+	mode            gameMode
+	humanSide       core.Side
+	difficulty      ai.Difficulty
+	setupDifficulty ai.Difficulty
+	showSetup       bool
+	hasStartedGame  bool
 
-	p1 = player.NewPlayer()
-	p1.SetIsFirst(true) //默认p1先手
-	p1.SetIsDown(true)  //默认p1在棋盘下方
-	p1.SetGroup(core.Group1)
+	flipped      bool
+	selected     *core.Coord
+	legalTargets []core.Coord
+	notice       string
+	noticeIsErr  bool
 
-	p2 = player.NewPlayer()
+	// 异步电脑思考状态（仅在 Ebiten 主循环线程读写，后台协程只读值拷贝盘面）
+	aiThinking    bool
+	aiFailed      bool
+	aiCancel      context.CancelFunc
+	aiGen         uint64
+	aiStartedAt   time.Time
+	aiResultCh    chan aiMoveResult
+	pendingAIMove *aiMoveResult
 
-	p2.SetGroup(core.Group2)
+	// 底部操作栏按钮
+	btnUndo   *uiButton
+	btnFlip   *uiButton
+	btnResign *uiButton
+	btnReset  *uiButton
 
-	p1Ch := make(chan player.Statement, 1)
-	p2Ch := make(chan player.Statement, 1)
+	// 开局/切换阵营弹窗按钮
+	btnDiffEasy   *uiButton
+	btnDiffNormal *uiButton
+	btnDiffHard   *uiButton
+	btnPickRed    *uiButton
+	btnPickBlack  *uiButton
+	btnPickPvP    *uiButton
+	btnSetupBack  *uiButton
 
-	//先手执红棋，根据先手创建棋子
+	// 终局弹窗按钮
+	btnOverlayAgain *uiButton
+	btnOverlaySetup *uiButton
+	btnOverlayUndo  *uiButton
+}
+
+// NewGame 创建并初始化象棋应用实例，默认进入开局选边界面。
+func NewGame() (*Game, error) {
+	res, err := LoadAssets()
+	if err != nil {
+		return nil, err
+	}
 
 	g := &Game{
-		sprites:             nil,
-		boardLogicZeroPoint: coordinate{x: boardLogicZeroX, y: boardLogicZeroY},
-		gridLength:          gridLength,
-		spriteReparation:    spriteReparation,
-		player1:             p1,
-		player2:             p2,
-		p1Ch:                p1Ch,
-		p2Ch:                p2Ch,
-		gameCore:            nil,
-		coreCh:              nil,
+		engine:          core.NewGame(),
+		assets:          res,
+		mode:            modePvE,
+		humanSide:       core.Red,
+		difficulty:      ai.LevelNormal,
+		setupDifficulty: ai.LevelNormal,
+		showSetup:       true,
+		notice:          "请选择执红先行或执黑后行，开始人机对弈",
 	}
-
-	g.initSprites(p1, p2)
-	if p1.GetIsFirst() {
-		g.nextRoundGroup = p1.GetGroup()
-	} else {
-		g.nextRoundGroup = p2.GetGroup()
-	}
-
-	g.winner = ""
-	g.onceAgainBtn = &onceAgainBtn{
-		image:      ebitenOnceAgainBtnImage,
-		alphaImage: ebitenOnceAgainBtnAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength,
-	}
-
-	//启动内核
-	g.gameCore = new(chessgame.ChessGame)
-	err := g.gameCore.InitialGame(p1, p2)
-	if err != nil {
-		log.Fatal(err)
-	}
-	g.coreCh = g.gameCore.Run(p1Ch, p2Ch)
-
-	return g
+	g.initButtons()
+	return g, nil
 }
 
-func (g *Game) Update() error {
+func (g *Game) initButtons() {
+	// 底部功能栏 4 按钮
+	btnW := 112
+	btnH := 34
+	gap := 20
+	totalW := 4*btnW + 3*gap
+	startX := (ScreenWidth - totalW) / 2
+	btnY := headerHeight + boardAreaHeight + 42
 
-	//如果发生鼠标左键点击事件
-	if inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
-		g.gameMsg = nil
+	g.btnUndo = &uiButton{x: startX, y: btnY, w: btnW, h: btnH, label: "悔棋 (Z)", enabled: false}
+	g.btnFlip = &uiButton{x: startX + (btnW + gap), y: btnY, w: btnW, h: btnH, label: "翻转 (F)", enabled: true}
+	g.btnResign = &uiButton{x: startX + 2*(btnW+gap), y: btnY, w: btnW, h: btnH, label: "认输", enabled: false}
+	g.btnReset = &uiButton{x: startX + 3*(btnW+gap), y: btnY, w: btnW, h: btnH, label: "新局 (R)", enabled: true}
 
-		//如果已经产生胜者，只需要判断是否点击了再来一局按钮
-		if len(g.winner) > 0 {
-			if g.onceAgainBtn.In(ebiten.CursorPosition()) {
-				//重置棋局
+	// 开局选边弹窗按钮
+	cardW := 376
+	cardH := 316
+	cardX := (ScreenWidth - cardW) / 2
+	cardY := headerHeight + (boardAreaHeight-cardH)/2
 
-				//切换先手
-				if g.player1.GetIsFirst() {
-					g.player2.SetIsFirst(true)
-					g.player1.SetIsFirst(false)
-				} else {
-					g.player1.SetIsFirst(true)
-					g.player2.SetIsFirst(false)
-				}
+	diffW := 96
+	diffGap := 16
+	diffStartX := cardX + (cardW-(3*diffW+2*diffGap))/2
+	diffY := cardY + 114
+	g.btnDiffEasy = &uiButton{x: diffStartX, y: diffY, w: diffW, h: 32, label: "入门", enabled: true}
+	g.btnDiffNormal = &uiButton{x: diffStartX + (diffW + diffGap), y: diffY, w: diffW, h: 32, label: "进阶", enabled: true}
+	g.btnDiffHard = &uiButton{x: diffStartX + 2*(diffW+diffGap), y: diffY, w: diffW, h: 32, label: "挑战", enabled: true}
 
-				//重新摆棋
-				g.initSprites(g.player1, g.player2)
-				if g.player1.GetIsFirst() {
-					g.nextRoundGroup = g.player1.GetGroup()
-				} else {
-					g.nextRoundGroup = g.player2.GetGroup()
-				}
+	sideW := 148
+	sideGap := 24
+	sideStartX := cardX + (cardW-(2*sideW+sideGap))/2
+	sideY := cardY + 174
+	g.btnPickRed = &uiButton{x: sideStartX, y: sideY, w: sideW, h: 46, label: "执红先行", enabled: true, style: btnStyleRed}
+	g.btnPickBlack = &uiButton{x: sideStartX + sideW + sideGap, y: sideY, w: sideW, h: 46, label: "执黑后行", enabled: true, style: btnStyleBlack}
 
-				//内核也要重置棋局
-				err := g.gameCore.ResetGame()
-				if err != nil {
-					return err
-				}
-				g.coreCh = g.gameCore.Run(g.p1Ch, g.p2Ch)
+	secY := cardY + 244
+	g.btnPickPvP = &uiButton{x: sideStartX, y: secY, w: 2*sideW + sideGap, h: 36, label: "双人同屏对弈", enabled: true, style: btnStyleSecondary}
+	g.btnSetupBack = &uiButton{x: sideStartX + sideW + sideGap, y: secY, w: sideW, h: 36, label: "返回对局", enabled: false, style: btnStyleSecondary}
 
-				//重置获胜记录和其他信息
-				g.winner = ""
-				g.gameMsg = nil
-				g.clickedSprite = nil
-
-			}
-
-			return nil
-		}
-
-		//是否点击了棋子
-		if sp := g.spriteAt(ebiten.CursorPosition()); sp != nil {
-			//如果选中的棋子就是当前应该下棋的阵营
-			if sp.group == g.nextRoundGroup {
-				//将棋子设置为点击状态并记录
-				if g.clickedSprite != nil {
-					g.clickedSprite.clicked = false
-				}
-
-				sp.clicked = true
-				g.clickedSprite = sp
-			}
-			if sp.group != g.nextRoundGroup {
-				//如果之前没有棋子被选中，就不记录。如果之前已经有棋子被选中说明是要吃棋
-				if g.clickedSprite != nil {
-					g.moveSpriteToFront(sp)
-
-					// 将操作传给核心层校验，然后移动被选中的棋子到目标坐标
-					sourceCoreX, sourceCoreY := g.transformCoordinate(g.clickedSprite.x-g.spriteReparation, g.clickedSprite.y-g.spriteReparation)
-					targetCoreX, targetCoreY := g.transformCoordinate(sp.x-g.spriteReparation, sp.y-g.spriteReparation)
-					if g.player1.GetGroup() == g.nextRoundGroup {
-
-						g.p1Ch <- player.Statement{
-							Group: g.player1.GetGroup(),
-							Code:  g.clickedSprite.code,
-							Source: core.Coordinate{
-								X: sourceCoreX,
-								Y: sourceCoreY,
-							},
-							Target: core.Coordinate{
-								X: targetCoreX,
-								Y: targetCoreY,
-							},
-						}
-					} else {
-						g.p2Ch <- player.Statement{
-							Group: g.player2.GetGroup(),
-							Code:  g.clickedSprite.code,
-							Source: core.Coordinate{
-								X: sourceCoreX,
-								Y: sourceCoreY,
-							},
-							Target: core.Coordinate{
-								X: targetCoreX,
-								Y: targetCoreY,
-							},
-						}
-					}
-
-					//接收回复
-					msg := <-g.coreCh
-					//fmt.Println(msg)
-					g.gameMsg = &msg
-
-					if msg.Event == chessgame.Done || msg.Event == chessgame.Fin {
-						//校验通过，移动游戏界面的棋子
-						g.clickedSprite.MoveTo(sp.x, sp.y)
-						//修改坐标
-						g.clickedSprite.x = sp.x
-						g.clickedSprite.y = sp.y
-
-						//删除原来在这个坐标的棋子
-						g.deleteSprite(sp)
-						//重置棋子选中状态和修改下一回合标记
-						g.clickedSprite.clicked = false
-						g.clickedSprite = nil
-						if g.nextRoundGroup == g.player1.GetGroup() {
-							g.nextRoundGroup = g.player2.GetGroup()
-						} else {
-							g.nextRoundGroup = g.player1.GetGroup()
-						}
-
-						//TODO 如果出现赢家
-						if msg.Event == chessgame.Fin {
-							//获取胜利阵营
-							group := msg.WonGroup
-							//判断玩家哪个属于这个阵营
-							pl := g.getPlayerByGroup(group)
-							if pl.GetIsFirst() {
-								g.winner = "红方"
-							} else {
-								g.winner = "黑方"
-							}
-
-						}
-					}
-				}
-			}
-
-		} else {
-			//没有点击到棋子。判断是否点击的是棋盘格
-			if !g.InBoard(ebiten.CursorPosition()) {
-				return nil
-			}
-			//修正坐标
-			x, y := g.revisesCoordinate(ebiten.CursorPosition())
-			//fmt.Printf("revisesCoordinate to [%d,%d]\n", x, y)
-			coreX, coreY := g.transformCoordinate(x, y)
-			//如果已经有棋子被选中，说明玩家想把棋子移动到选中坐标
-			if g.clickedSprite == nil {
-				return nil
-			}
-
-			if g.clickedSprite.group != g.nextRoundGroup {
-				return nil
-			}
-			g.moveSpriteToFront(g.clickedSprite)
-			// 将操作传给核心层校验，然后移动被选中的棋子到目标坐标
-			sourceCoreX, sourceCoreY := g.transformCoordinate(g.clickedSprite.x-g.spriteReparation, g.clickedSprite.y-g.spriteReparation)
-			if g.player1.GetGroup() == g.nextRoundGroup {
-				g.p1Ch <- player.Statement{
-					Group: g.player1.GetGroup(),
-					Code:  g.clickedSprite.code,
-					Source: core.Coordinate{
-						X: sourceCoreX,
-						Y: sourceCoreY,
-					},
-					Target: core.Coordinate{
-						X: coreX,
-						Y: coreY,
-					},
-				}
-			} else {
-				g.p2Ch <- player.Statement{
-					Group: g.player2.GetGroup(),
-					Code:  g.clickedSprite.code,
-					Source: core.Coordinate{
-						X: sourceCoreX,
-						Y: sourceCoreY,
-					},
-					Target: core.Coordinate{
-						X: coreX,
-						Y: coreY,
-					},
-				}
-			}
-
-			//接收回复
-			msg := <-g.coreCh
-			//fmt.Println(msg)
-			g.gameMsg = &msg
-
-			if msg.Event == chessgame.Done || msg.Event == chessgame.Fin {
-				//校验通过，移动游戏界面的棋子
-				g.clickedSprite.MoveTo(x+g.spriteReparation, y+g.spriteReparation)
-
-				//重置棋子选中状态和修改下一回合标记
-				g.clickedSprite.clicked = false
-				g.clickedSprite = nil
-				if g.nextRoundGroup == g.player1.GetGroup() {
-					g.nextRoundGroup = g.player2.GetGroup()
-				} else {
-					g.nextRoundGroup = g.player1.GetGroup()
-				}
-
-				if msg.Event == chessgame.Fin {
-					//获取胜利阵营
-					group := msg.WonGroup
-					//判断玩家哪个属于这个阵营
-					pl := g.getPlayerByGroup(group)
-					if pl.GetIsFirst() {
-						g.winner = "红方"
-					} else {
-						g.winner = "黑方"
-					}
-
-				}
-
-			}
-
-		}
-	}
-	return nil
+	// 终局弹窗按钮（3 个按钮）
+	ovBtnW := 96
+	ovGap := 12
+	ovTotalW := 3*ovBtnW + 2*ovGap
+	ovStartX := (ScreenWidth - ovTotalW) / 2
+	ovBtnY := headerHeight + boardAreaHeight/2 + 34
+	g.btnOverlayAgain = &uiButton{x: ovStartX, y: ovBtnY, w: ovBtnW, h: 38, label: "再来一局", enabled: true}
+	g.btnOverlaySetup = &uiButton{x: ovStartX + (ovBtnW + ovGap), y: ovBtnY, w: ovBtnW, h: 38, label: "更换阵营", enabled: true, style: btnStyleSecondary}
+	g.btnOverlayUndo = &uiButton{x: ovStartX + 2*(ovBtnW+ovGap), y: ovBtnY, w: ovBtnW, h: 38, label: "悔棋继续", enabled: true}
 }
 
-func (g *Game) Draw(screen *ebiten.Image) {
-	//绘制棋盘
-	screen.DrawImage(ebitenBoardImage, &ebiten.DrawImageOptions{})
-
-	//绘制棋子
-	for _, s := range g.sprites {
-		if s.clicked {
-			s.Draw(screen, 0.7)
-		} else {
-			s.Draw(screen, 1)
-		}
-	}
-
-	g.ShowGameMsg(screen)
-
-	if len(g.winner) > 0 {
-		g.drawWinner(screen)
-	}
-
+// Close 取消可能正在运行的电脑思考协程并释放资源。
+func (g *Game) Close() {
+	g.cancelAITurn()
 }
 
 func (g *Game) Layout(outsideWidth, outsideHeight int) (int, int) {
 	return ScreenWidth, ScreenHeight
 }
 
-func (g *Game) Close() {
-	close(g.p1Ch)
-	close(g.p2Ch)
-	g.gameCore.Close()
-}
+func (g *Game) Update() error {
+	// 1. 处理后台 AI 思考结果（非阻塞，不卡帧）
+	g.pollAIResult()
 
-// 初始化棋盘上各个棋子的精灵：先手执红棋，并且根据玩家意愿确定坐在那一方
-func (g *Game) initSprites(p1, p2 player.PlayerInterface) {
-	g.sprites = make([]*Sprite, 32)
+	snap := g.engine.Snapshot()
+	g.syncButtonStates(&snap)
 
-	if p1.GetIsFirst() {
-		//确定p1执红棋
-		if p1.GetIsDown() {
-			//红棋在棋盘下边儿
-			g.initSpritesP1IsFirstAndDown(p1, p2)
+	// 2. 若当前轮到电脑行棋且未在弹窗中，自动启动异步思考
+	if !g.showSetup && g.mode == modePvE && !snap.Status.IsOver() && snap.Turn != g.humanSide && !g.aiThinking && !g.aiFailed {
+		g.startAITurn()
+	}
+
+	// 3. 键盘快捷键
+	if inpututil.IsKeyJustPressed(ebiten.KeyEscape) {
+		if g.showSetup && g.hasStartedGame {
+			g.showSetup = false
+			return nil
+		}
+		if g.selected != nil {
+			g.clearSelection()
+			g.restoreIdleNotice(&snap)
+		}
+	}
+	if !g.showSetup {
+		if inpututil.IsKeyJustPressed(ebiten.KeyZ) || inpututil.IsKeyJustPressed(ebiten.KeyBackspace) {
+			g.handleUndo()
+			return nil
+		}
+		if inpututil.IsKeyJustPressed(ebiten.KeyF) {
+			g.handleFlip()
+			return nil
+		}
+		if inpututil.IsKeyJustPressed(ebiten.KeyR) {
+			g.openSetupModal()
+			return nil
+		}
+	}
+
+	if !inpututil.IsMouseButtonJustPressed(ebiten.MouseButtonLeft) {
+		return nil
+	}
+	mx, my := ebiten.CursorPosition()
+
+	// 4. 开局选边弹窗优先响应点击
+	if g.showSetup {
+		g.handleSetupClick(mx, my)
+		return nil
+	}
+
+	// 5. 底部功能栏按钮（电脑思考时依然可用）
+	switch {
+	case g.btnUndo.Contains(mx, my):
+		g.handleUndo()
+		return nil
+	case g.btnFlip.Contains(mx, my):
+		g.handleFlip()
+		return nil
+	case g.btnResign.Contains(mx, my):
+		g.handleResign()
+		return nil
+	case g.btnReset.Contains(mx, my):
+		g.openSetupModal()
+		return nil
+	}
+
+	// 6. 终局弹窗交互
+	if snap.Status.IsOver() {
+		switch {
+		case g.btnOverlayAgain.Contains(mx, my):
+			g.restartCurrentMode()
+		case g.btnOverlaySetup.Contains(mx, my):
+			g.openSetupModal()
+		case g.btnOverlayUndo.Contains(mx, my):
+			g.handleUndo()
+		}
+		return nil
+	}
+
+	// 7. 人机模式下非玩家回合禁止操作棋盘
+	if !g.isHumanTurn(snap.Turn) || g.aiThinking {
+		return nil
+	}
+
+	// 8. 棋盘落子交互
+	coord, hit := g.hitBoard(mx, my, &snap.Board)
+	if !hit {
+		if g.selected != nil {
+			g.clearSelection()
+			g.restoreIdleNotice(&snap)
+		}
+		return nil
+	}
+
+	clickedPiece := snap.Board.At(coord)
+
+	// 点到当前可操作己方棋子：选中或取消选中
+	if !clickedPiece.IsEmpty() && clickedPiece.Side == snap.Turn {
+		if g.selected != nil && *g.selected == coord {
+			g.clearSelection()
+			g.restoreIdleNotice(&snap)
+			return nil
+		}
+		c := coord
+		g.selected = &c
+		g.legalTargets = g.engine.LegalMoves(coord)
+		if len(g.legalTargets) == 0 {
+			g.setNotice(fmt.Sprintf("已选中 %s，当前无合法落点", clickedPiece.Name()), true)
 		} else {
-			//红棋在棋盘上边儿
-			g.initSpritesP1IsFirstAndUp(p1, p2)
+			g.setNotice(fmt.Sprintf("已选中 %s，请选择目标落点", clickedPiece.Name()), false)
 		}
-
-		return
+		return nil
 	}
 
-	//p2先手执红棋
-	if p2.GetIsDown() {
-		//p2在棋盘下边儿
-		g.initSpritesP2IsFirstAndDown(p1, p2)
+	// 已选中棋子，尝试移动到目标位置或吃子
+	if g.selected != nil {
+		res, err := g.engine.ApplyMove(core.Move{From: *g.selected, To: coord})
+		if err != nil {
+			g.setNotice(err.Error(), true)
+			return nil
+		}
+		g.clearSelection()
+		g.aiFailed = false
+		g.setNotice(g.formatMoveNotice(res), false)
+		// 玩家落子后同帧立即启动电脑思考，避免首帧出现空白或思考计时抖动
+		if g.mode == modePvE && !res.Status.IsOver() && res.NextTurn != g.humanSide {
+			g.startAITurn()
+		}
+	}
+
+	return nil
+}
+
+func (g *Game) isHumanTurn(turn core.Side) bool {
+	if g.mode == modePvP {
+		return true
+	}
+	return turn == g.humanSide
+}
+
+func (g *Game) canUndo(snap *core.Snapshot) bool {
+	if g.mode == modePvP {
+		return snap.MoveCount > 0
+	}
+	if g.humanSide == core.Red {
+		return snap.MoveCount >= 1
+	}
+	// 玩家执黑时，第 1 步是电脑红方开局，玩家至少走过一步（总步数 >= 2）才允许悔棋
+	return snap.MoveCount >= 2
+}
+
+func (g *Game) syncButtonStates(snap *core.Snapshot) {
+	g.btnUndo.enabled = !g.showSetup && g.canUndo(snap)
+	g.btnFlip.enabled = !g.showSetup
+	g.btnResign.enabled = !g.showSetup && !snap.Status.IsOver()
+	g.btnReset.enabled = !g.showSetup
+	g.btnOverlayUndo.enabled = g.canUndo(snap)
+
+	// 难度高亮态（反映弹窗内的暂选难度，不干扰当前进行中对局）
+	g.btnDiffEasy.style = btnStyleSecondary
+	g.btnDiffNormal.style = btnStyleSecondary
+	g.btnDiffHard.style = btnStyleSecondary
+	switch g.setupDifficulty {
+	case ai.LevelEasy:
+		g.btnDiffEasy.style = btnStyleActive
+	case ai.LevelNormal:
+		g.btnDiffNormal.style = btnStyleActive
+	case ai.LevelHard:
+		g.btnDiffHard.style = btnStyleActive
+	}
+
+	// 中途打开新局面板时，底部并排显示“双人同屏”和“返回对局”
+	cardW := 376
+	cardX := (ScreenWidth - cardW) / 2
+	sideW := 148
+	sideGap := 24
+	sideStartX := cardX + (cardW-(2*sideW+sideGap))/2
+	if g.hasStartedGame {
+		g.btnPickPvP.x = sideStartX
+		g.btnPickPvP.w = sideW
+		g.btnPickPvP.label = "双人同屏"
+		g.btnSetupBack.enabled = true
 	} else {
-		//p2在棋盘上边儿
-		g.initSpritesP2IsFirstAndUp(p1, p2)
-
+		g.btnPickPvP.x = sideStartX
+		g.btnPickPvP.w = 2*sideW + sideGap
+		g.btnPickPvP.label = "双人同屏对弈"
+		g.btnSetupBack.enabled = false
 	}
-
-	return
 }
 
-func (g *Game) initSpritesP1IsFirstAndDown(p1, p2 player.PlayerInterface) {
-
-	//p1先手执红棋
-	g.sprites[0] = &Sprite{
-		image:      ebitenBlackJuImage,
-		alphaImage: ebitenBlackJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ju,
+func (g *Game) handleSetupClick(mx, my int) {
+	switch {
+	case g.btnDiffEasy.Contains(mx, my):
+		g.setupDifficulty = ai.LevelEasy
+	case g.btnDiffNormal.Contains(mx, my):
+		g.setupDifficulty = ai.LevelNormal
+	case g.btnDiffHard.Contains(mx, my):
+		g.setupDifficulty = ai.LevelHard
+	case g.btnPickRed.Contains(mx, my):
+		g.difficulty = g.setupDifficulty
+		g.startPvEGame(core.Red)
+	case g.btnPickBlack.Contains(mx, my):
+		g.difficulty = g.setupDifficulty
+		g.startPvEGame(core.Black)
+	case g.btnPickPvP.Contains(mx, my):
+		g.startPvPGame()
+	case g.btnSetupBack.Contains(mx, my):
+		g.showSetup = false
 	}
-	g.sprites[1] = &Sprite{
-		image:      ebitenBlackMaImage,
-		alphaImage: ebitenBlackMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[2] = &Sprite{
-		image:      ebitenBlackXiangImage,
-		alphaImage: ebitenBlackXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[3] = &Sprite{
-		image:      ebitenBlackShiImage,
-		alphaImage: ebitenBlackShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[4] = &Sprite{
-		image:      ebitenBlackJiangImage,
-		alphaImage: ebitenBlackJiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.JiangShuai,
-	}
-	g.sprites[5] = &Sprite{
-		image:      ebitenBlackShiImage,
-		alphaImage: ebitenBlackShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 5*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[6] = &Sprite{
-		image:      ebitenBlackXiangImage,
-		alphaImage: ebitenBlackXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[7] = &Sprite{
-		image:      ebitenBlackMaImage,
-		alphaImage: ebitenBlackMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[8] = &Sprite{
-		image:      ebitenBlackJuImage,
-		alphaImage: ebitenBlackJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ju,
-	}
-	g.sprites[9] = &Sprite{
-		image:      ebitenBlackPaoImage,
-		alphaImage: ebitenBlackPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 2*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Pao,
-	}
-	g.sprites[10] = &Sprite{
-		image:      ebitenBlackPaoImage,
-		alphaImage: ebitenBlackPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 2*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Pao,
-	}
-	g.sprites[11] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[12] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[13] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[14] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[15] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[16] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[17] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[18] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[19] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[20] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[21] = &Sprite{
-		image:      ebitenRedPaoImage,
-		alphaImage: ebitenRedPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Pao,
-	}
-
-	g.sprites[22] = &Sprite{
-		image:      ebitenRedPaoImage,
-		alphaImage: ebitenRedPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Pao,
-	}
-
-	g.sprites[23] = &Sprite{
-		image:      ebitenRedJuImage,
-		alphaImage: ebitenRedJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ju,
-	}
-	g.sprites[24] = &Sprite{
-		image:      ebitenRedMaImage,
-		alphaImage: ebitenRedMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 1*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[25] = &Sprite{
-		image:      ebitenRedXiangImage,
-		alphaImage: ebitenRedXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[26] = &Sprite{
-		image:      ebitenRedShiImage,
-		alphaImage: ebitenRedShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[27] = &Sprite{
-		image:      ebitenRedShuaiImage,
-		alphaImage: ebitenRedShuaiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.JiangShuai,
-	}
-	g.sprites[28] = &Sprite{
-		image:      ebitenRedShiImage,
-		alphaImage: ebitenRedShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 5*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Shi,
-	}
-
-	g.sprites[29] = &Sprite{
-		image:      ebitenRedXiangImage,
-		alphaImage: ebitenRedXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[30] = &Sprite{
-		image:      ebitenRedMaImage,
-		alphaImage: ebitenRedMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[31] = &Sprite{
-		image:      ebitenRedJuImage,
-		alphaImage: ebitenRedJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ju,
-	}
-
 }
 
-func (g *Game) initSpritesP1IsFirstAndUp(p1, p2 player.PlayerInterface) {
+func (g *Game) startPvEGame(humanSide core.Side) {
+	g.cancelAITurn()
+	g.mode = modePvE
+	g.humanSide = humanSide
+	g.flipped = (humanSide == core.Black)
+	g.showSetup = false
+	g.hasStartedGame = true
+	g.aiFailed = false
+	g.engine.Reset()
+	g.clearSelection()
 
-	g.sprites[0] = &Sprite{
-		image:      ebitenRedJuImage,
-		alphaImage: ebitenRedJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ju,
+	if humanSide == core.Red {
+		g.setNotice(fmt.Sprintf("人机对弈（%s）：你执红先行，请落子", g.difficulty), false)
+	} else {
+		g.setNotice(fmt.Sprintf("人机对弈（%s）：你执黑后行，电脑红方思考中...", g.difficulty), false)
+		g.startAITurn()
 	}
-	g.sprites[1] = &Sprite{
-		image:      ebitenRedMaImage,
-		alphaImage: ebitenRedMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[2] = &Sprite{
-		image:      ebitenRedXiangImage,
-		alphaImage: ebitenRedXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[3] = &Sprite{
-		image:      ebitenRedShiImage,
-		alphaImage: ebitenRedShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[4] = &Sprite{
-		image:      ebitenRedShuaiImage,
-		alphaImage: ebitenRedShuaiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.JiangShuai,
-	}
-	g.sprites[5] = &Sprite{
-		image:      ebitenRedShiImage,
-		alphaImage: ebitenRedShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 5*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[6] = &Sprite{
-		image:      ebitenRedXiangImage,
-		alphaImage: ebitenRedXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[7] = &Sprite{
-		image:      ebitenRedMaImage,
-		alphaImage: ebitenRedMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[8] = &Sprite{
-		image:      ebitenRedJuImage,
-		alphaImage: ebitenRedJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ju,
-	}
-	g.sprites[9] = &Sprite{
-		image:      ebitenRedPaoImage,
-		alphaImage: ebitenRedPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 2*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Pao,
-	}
-	g.sprites[10] = &Sprite{
-		image:      ebitenRedPaoImage,
-		alphaImage: ebitenRedPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 2*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Pao,
-	}
-	g.sprites[11] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[12] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[13] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[14] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[15] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[16] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[17] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[18] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[19] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[20] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[21] = &Sprite{
-		image:      ebitenBlackPaoImage,
-		alphaImage: ebitenBlackPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Pao,
-	}
-
-	g.sprites[22] = &Sprite{
-		image:      ebitenBlackPaoImage,
-		alphaImage: ebitenBlackPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Pao,
-	}
-
-	g.sprites[23] = &Sprite{
-		image:      ebitenBlackJuImage,
-		alphaImage: ebitenBlackJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ju,
-	}
-	g.sprites[24] = &Sprite{
-		image:      ebitenBlackMaImage,
-		alphaImage: ebitenBlackMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 1*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[25] = &Sprite{
-		image:      ebitenBlackXiangImage,
-		alphaImage: ebitenBlackXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[26] = &Sprite{
-		image:      ebitenBlackShiImage,
-		alphaImage: ebitenBlackShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[27] = &Sprite{
-		image:      ebitenBlackJiangImage,
-		alphaImage: ebitenBlackJiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.JiangShuai,
-	}
-	g.sprites[28] = &Sprite{
-		image:      ebitenBlackShiImage,
-		alphaImage: ebitenBlackShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 5*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Shi,
-	}
-
-	g.sprites[29] = &Sprite{
-		image:      ebitenBlackXiangImage,
-		alphaImage: ebitenBlackXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[30] = &Sprite{
-		image:      ebitenBlackMaImage,
-		alphaImage: ebitenBlackMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[31] = &Sprite{
-		image:      ebitenBlackJuImage,
-		alphaImage: ebitenBlackJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ju,
-	}
-
 }
 
-func (g *Game) initSpritesP2IsFirstAndUp(p1, p2 player.PlayerInterface) {
-
-	//p2先手执红棋
-	g.sprites[0] = &Sprite{
-		image:      ebitenRedJuImage,
-		alphaImage: ebitenRedJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ju,
-	}
-	g.sprites[1] = &Sprite{
-		image:      ebitenRedMaImage,
-		alphaImage: ebitenRedMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[2] = &Sprite{
-		image:      ebitenRedXiangImage,
-		alphaImage: ebitenRedXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[3] = &Sprite{
-		image:      ebitenRedShiImage,
-		alphaImage: ebitenRedShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[4] = &Sprite{
-		image:      ebitenRedShuaiImage,
-		alphaImage: ebitenRedShuaiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.JiangShuai,
-	}
-	g.sprites[5] = &Sprite{
-		image:      ebitenRedShiImage,
-		alphaImage: ebitenRedShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 5*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[6] = &Sprite{
-		image:      ebitenRedXiangImage,
-		alphaImage: ebitenRedXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[7] = &Sprite{
-		image:      ebitenRedMaImage,
-		alphaImage: ebitenRedMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[8] = &Sprite{
-		image:      ebitenRedJuImage,
-		alphaImage: ebitenRedJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ju,
-	}
-	g.sprites[9] = &Sprite{
-		image:      ebitenRedPaoImage,
-		alphaImage: ebitenRedPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 2*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Pao,
-	}
-	g.sprites[10] = &Sprite{
-		image:      ebitenRedPaoImage,
-		alphaImage: ebitenRedPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 2*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Pao,
-	}
-	g.sprites[11] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[12] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[13] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[14] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[15] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[16] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[17] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[18] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[19] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[20] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[21] = &Sprite{
-		image:      ebitenBlackPaoImage,
-		alphaImage: ebitenBlackPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Pao,
-	}
-
-	g.sprites[22] = &Sprite{
-		image:      ebitenBlackPaoImage,
-		alphaImage: ebitenBlackPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Pao,
-	}
-
-	g.sprites[23] = &Sprite{
-		image:      ebitenBlackJuImage,
-		alphaImage: ebitenBlackJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ju,
-	}
-	g.sprites[24] = &Sprite{
-		image:      ebitenBlackMaImage,
-		alphaImage: ebitenBlackMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 1*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[25] = &Sprite{
-		image:      ebitenBlackXiangImage,
-		alphaImage: ebitenBlackXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[26] = &Sprite{
-		image:      ebitenBlackShiImage,
-		alphaImage: ebitenBlackShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[27] = &Sprite{
-		image:      ebitenBlackJiangImage,
-		alphaImage: ebitenBlackJiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.JiangShuai,
-	}
-	g.sprites[28] = &Sprite{
-		image:      ebitenBlackShiImage,
-		alphaImage: ebitenBlackShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 5*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Shi,
-	}
-
-	g.sprites[29] = &Sprite{
-		image:      ebitenBlackXiangImage,
-		alphaImage: ebitenBlackXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[30] = &Sprite{
-		image:      ebitenBlackMaImage,
-		alphaImage: ebitenBlackMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[31] = &Sprite{
-		image:      ebitenBlackJuImage,
-		alphaImage: ebitenBlackJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ju,
-	}
-
+func (g *Game) startPvPGame() {
+	g.cancelAITurn()
+	g.mode = modePvP
+	g.humanSide = core.SideNone
+	g.flipped = false
+	g.showSetup = false
+	g.hasStartedGame = true
+	g.aiFailed = false
+	g.engine.Reset()
+	g.clearSelection()
+	g.setNotice("双人同屏对弈开始，红方先行", false)
 }
 
-func (g *Game) initSpritesP2IsFirstAndDown(p1, p2 player.PlayerInterface) {
-
-	g.sprites[0] = &Sprite{
-		image:      ebitenBlackJuImage,
-		alphaImage: ebitenBlackJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ju,
+func (g *Game) restartCurrentMode() {
+	if g.mode == modePvE {
+		g.startPvEGame(g.humanSide)
+	} else {
+		g.startPvPGame()
 	}
-	g.sprites[1] = &Sprite{
-		image:      ebitenBlackMaImage,
-		alphaImage: ebitenBlackMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[2] = &Sprite{
-		image:      ebitenBlackXiangImage,
-		alphaImage: ebitenBlackXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[3] = &Sprite{
-		image:      ebitenBlackShiImage,
-		alphaImage: ebitenBlackShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[4] = &Sprite{
-		image:      ebitenBlackJiangImage,
-		alphaImage: ebitenBlackJiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.JiangShuai,
-	}
-	g.sprites[5] = &Sprite{
-		image:      ebitenBlackShiImage,
-		alphaImage: ebitenBlackShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 5*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[6] = &Sprite{
-		image:      ebitenBlackXiangImage,
-		alphaImage: ebitenBlackXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[7] = &Sprite{
-		image:      ebitenBlackMaImage,
-		alphaImage: ebitenBlackMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[8] = &Sprite{
-		image:      ebitenBlackJuImage,
-		alphaImage: ebitenBlackJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Ju,
-	}
-	g.sprites[9] = &Sprite{
-		image:      ebitenBlackPaoImage,
-		alphaImage: ebitenBlackPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 2*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Pao,
-	}
-	g.sprites[10] = &Sprite{
-		image:      ebitenBlackPaoImage,
-		alphaImage: ebitenBlackPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 2*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.Pao,
-	}
-	g.sprites[11] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[12] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[13] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[14] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-	g.sprites[15] = &Sprite{
-		image:      ebitenBlackZuImage,
-		alphaImage: ebitenBlackZuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 3*g.gridLength + g.spriteReparation,
-		group:      p1.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[16] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[17] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[18] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[19] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[20] = &Sprite{
-		image:      ebitenRedBingImage,
-		alphaImage: ebitenRedBingAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 6*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.BingZu,
-	}
-
-	g.sprites[21] = &Sprite{
-		image:      ebitenRedPaoImage,
-		alphaImage: ebitenRedPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Pao,
-	}
-
-	g.sprites[22] = &Sprite{
-		image:      ebitenRedPaoImage,
-		alphaImage: ebitenRedPaoAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Pao,
-	}
-
-	g.sprites[23] = &Sprite{
-		image:      ebitenRedJuImage,
-		alphaImage: ebitenRedJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ju,
-	}
-	g.sprites[24] = &Sprite{
-		image:      ebitenRedMaImage,
-		alphaImage: ebitenRedMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 1*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[25] = &Sprite{
-		image:      ebitenRedXiangImage,
-		alphaImage: ebitenRedXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 2*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[26] = &Sprite{
-		image:      ebitenRedShiImage,
-		alphaImage: ebitenRedShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Shi,
-	}
-	g.sprites[27] = &Sprite{
-		image:      ebitenRedShuaiImage,
-		alphaImage: ebitenRedShuaiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 4*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.JiangShuai,
-	}
-	g.sprites[28] = &Sprite{
-		image:      ebitenRedShiImage,
-		alphaImage: ebitenRedShiAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 5*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Shi,
-	}
-
-	g.sprites[29] = &Sprite{
-		image:      ebitenRedXiangImage,
-		alphaImage: ebitenRedXiangAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 6*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Xiang,
-	}
-	g.sprites[30] = &Sprite{
-		image:      ebitenRedMaImage,
-		alphaImage: ebitenRedMaAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 7*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ma,
-	}
-	g.sprites[31] = &Sprite{
-		image:      ebitenRedJuImage,
-		alphaImage: ebitenRedJuAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 8*g.gridLength + g.spriteReparation,
-		y:          g.boardLogicZeroPoint.y + 9*g.gridLength + g.spriteReparation,
-		group:      p2.GetGroup(),
-		code:       core.Ju,
-	}
-
 }
 
-// 判断坐标是否在sprite范围内
-func (g *Game) spriteAt(x, y int) *Sprite {
-	for i := len(g.sprites) - 1; i >= 0; i-- {
-		s := g.sprites[i]
-		if s.In(x, y) {
-			return s
-		}
+func (g *Game) openSetupModal() {
+	if g.selected != nil {
+		g.clearSelection()
+		snap := g.engine.Snapshot()
+		g.restoreIdleNotice(&snap)
 	}
-	return nil
+	g.setupDifficulty = g.difficulty
+	g.showSetup = true
 }
 
-func (g *Game) moveSpriteToFront(sprite *Sprite) {
-	index := -1
-	for i, ss := range g.sprites {
-		if ss == sprite {
-			index = i
-			break
-		}
-	}
-	g.sprites = append(g.sprites[:index], g.sprites[index+1:]...)
-	g.sprites = append(g.sprites, sprite)
+func (g *Game) startAITurn() {
+	g.cancelAITurn()
+
+	boardCopy := g.engine.Board()
+	aiSide := g.engine.Turn()
+	historyCopy := g.engine.History()
+	difficulty := g.difficulty
+
+	g.aiGen++
+	gen := g.aiGen
+	ctx, cancel := context.WithCancel(context.Background())
+	ch := make(chan aiMoveResult, 1)
+
+	g.aiCancel = cancel
+	g.aiThinking = true
+	g.aiStartedAt = time.Now()
+	g.aiResultCh = ch
+	g.pendingAIMove = nil
+
+	go func() {
+		eng := ai.NewEngine(difficulty)
+		move, err := eng.ChooseMove(ctx, boardCopy, aiSide, historyCopy)
+		ch <- aiMoveResult{gen: gen, move: move, err: err}
+	}()
 }
 
-func (g *Game) deleteSprite(sprite *Sprite) {
-	index := -1
-	for i, ss := range g.sprites {
-		if ss == sprite {
-			index = i
-			break
-		}
+func (g *Game) cancelAITurn() {
+	if g.aiCancel != nil {
+		g.aiCancel()
+		g.aiCancel = nil
 	}
-	g.sprites = append(g.sprites[:index], g.sprites[index+1:]...)
-
+	g.aiGen++
+	g.aiThinking = false
+	g.aiResultCh = nil
+	g.pendingAIMove = nil
 }
 
-// InBoard 判断坐标是否位于棋盘内部
-func (g *Game) InBoard(x, y int) bool {
-	if x < boardLogicZeroX || x > boardLogicZeroX+8*gridLength {
-		return false
-	}
-	if y < boardLogicZeroY || y > boardLogicZeroY+9*gridLength {
-		return false
-	}
-	return true
-}
-
-// 修正点击棋盘的坐标精确落到棋盘格
-func (g *Game) revisesCoordinate(x, y int) (x2, y2 int) {
-
-	x = x - boardLogicZeroX
-	y = y - boardLogicZeroY
-
-	x2 = x / boardReparation * boardReparation
-	if x%boardReparation > boardReparation/2 {
-		x2 += boardReparation
-	}
-	x2 += boardLogicZeroX
-
-	y2 = y / boardReparation * boardReparation
-	if y%boardReparation > boardReparation/2 {
-		y2 += boardReparation
-	}
-	y2 += boardLogicZeroY
-
-	return x2, y2
-}
-
-// 将游戏界面坐标转换成核心层棋盘逻辑坐标
-func (g *Game) transformCoordinate(x, y int) (coreX, coreY int) {
-
-	//计算棋盘终点
-	dx := boardLogicZeroX + 8*gridLength
-	dy := boardLogicZeroY + 9*gridLength
-
-	coreX = (dx - x) / gridLength
-	coreY = (dy - y) / gridLength
-
-	return coreX, coreY
-}
-
-func (g *Game) ShowGameMsg(screen *ebiten.Image) {
-	if g.gameMsg == nil {
+func (g *Game) pollAIResult() {
+	if !g.aiThinking {
 		return
 	}
-	str := ""
-	str += fmt.Sprintf("结果：%s. ", g.gameMsg.Event)
 
-	if len(g.gameMsg.WonChessmanCode) > 0 {
-		str += fmt.Sprintf("吃棋：%s. ", g.gameMsg.WonChessmanCode)
+	if g.pendingAIMove == nil && g.aiResultCh != nil {
+		select {
+		case res := <-g.aiResultCh:
+			if res.gen != g.aiGen {
+				return
+			}
+			g.pendingAIMove = &res
+		default:
+			return
+		}
 	}
 
-	if len(g.gameMsg.Msg) > 0 {
-		str += fmt.Sprintf("消息：%s. ", g.gameMsg.Msg)
+	if g.pendingAIMove == nil {
+		return
 	}
 
-	if g.gameMsg.WonGroup > 0 {
-		str += fmt.Sprintf("对局结束，胜：%d. ", g.gameMsg.WonGroup)
+	// 弹窗打开期间暂缓落子，保留已算好的结果，待“返回对局”时直接生效
+	if g.showSetup {
+		return
 	}
 
-	f := &text.GoTextFace{
-		Source:    hanziFaceSource,
-		Direction: text.DirectionLeftToRight,
-		Size:      24,
-		//Language:  language.Chinese,
+	// 保持轻微自然停顿，避免电脑瞬间落子导致视线跟丢
+	if time.Since(g.aiStartedAt) < aiMinThinkDelay {
+		return
 	}
-	op := &text.DrawOptions{}
-	op.GeoM.Translate(float64(g.boardLogicZeroPoint.x), float64(g.boardLogicZeroPoint.y+9*gridLength+30))
-	text.Draw(screen, str, f, op)
-	//ebitenutil.DebugPrintAt(screen, str, g.boardLogicZeroPoint.x, g.boardLogicZeroPoint.y+9*gridLength+30)
+
+	res := *g.pendingAIMove
+	if g.aiCancel != nil {
+		g.aiCancel()
+		g.aiCancel = nil
+	}
+	g.aiThinking = false
+	g.aiResultCh = nil
+	g.pendingAIMove = nil
+
+	if res.err != nil {
+		if res.err != context.Canceled {
+			g.aiFailed = true
+			g.setNotice("电脑思考异常: "+res.err.Error(), true)
+		}
+		return
+	}
+	if g.mode != modePvE || g.engine.Status().IsOver() || g.engine.Turn() == g.humanSide {
+		return
+	}
+
+	moveRes, err := g.engine.ApplyMove(res.move)
+	if err != nil {
+		g.aiFailed = true
+		g.setNotice("电脑落子异常: "+err.Error(), true)
+		return
+	}
+	g.clearSelection()
+	g.setNotice(g.formatMoveNotice(moveRes), false)
 }
 
-// 根据阵营获取玩家信息
-func (g *Game) getPlayerByGroup(group core.ChessmanGroup) player.PlayerInterface {
-	if g.player1.GetGroup() == group {
-		return g.player1
-	}
-	if g.player2.GetGroup() == group {
-		return g.player2
-	}
-	return nil
+func (g *Game) clearSelection() {
+	g.selected = nil
+	g.legalTargets = nil
 }
 
-func (g *Game) drawWinner(screen *ebiten.Image) {
-	//绘制胜利图标
+func (g *Game) setNotice(msg string, isErr bool) {
+	g.notice = msg
+	g.noticeIsErr = isErr
+}
+
+func (g *Game) restoreIdleNotice(snap *core.Snapshot) {
+	if snap.LastMove != nil {
+		role := snap.LastMove.Piece.Side.String()
+		if g.mode == modePvE {
+			if snap.LastMove.Piece.Side == g.humanSide {
+				role = "你 · " + role
+			} else {
+				role = "电脑 · " + role
+			}
+		}
+		msg := fmt.Sprintf("上一步：%s %s", role, snap.LastMove.Notation)
+		if !snap.LastMove.Captured.IsEmpty() {
+			msg += fmt.Sprintf("（吃%s）", snap.LastMove.Captured.Name())
+		}
+		if snap.InCheck {
+			msg += " · 将军！"
+		}
+		g.setNotice(msg, false)
+		return
+	}
+	if g.mode == modePvE {
+		g.setNotice(fmt.Sprintf("人机对弈（%s）：轮到%s走棋", g.difficulty, snap.Turn), false)
+	} else {
+		g.setNotice(fmt.Sprintf("双人同屏对弈：轮到%s走棋", snap.Turn), false)
+	}
+}
+
+func (g *Game) handleUndo() {
+	snap := g.engine.Snapshot()
+	if !g.canUndo(&snap) {
+		g.setNotice(core.ErrNothingToUndo.Error(), true)
+		return
+	}
+
+	g.cancelAITurn()
+	g.aiFailed = false
+
+	rec, err := g.engine.Undo()
+	if err != nil {
+		g.setNotice(err.Error(), true)
+		return
+	}
+
+	// 人机模式下若撤销 1 步后轮到电脑，则再撤销 1 步直接回到玩家回合
+	if g.mode == modePvE && g.engine.Turn() != g.humanSide && len(g.engine.History()) > 0 {
+		if prevRec, err2 := g.engine.Undo(); err2 == nil {
+			rec = prevRec
+		}
+	}
+
+	g.clearSelection()
+	g.setNotice(fmt.Sprintf("已悔棋，撤回 %s %s", rec.Piece.Side, rec.Notation), false)
+}
+
+func (g *Game) handleFlip() {
+	g.flipped = !g.flipped
+	if g.flipped {
+		g.setNotice("视角已切换：黑方在下", false)
+	} else {
+		g.setNotice("视角已切换：红方在下", false)
+	}
+}
+
+func (g *Game) handleResign() {
+	g.cancelAITurn()
+	side := g.engine.Turn()
+	if g.mode == modePvE {
+		side = g.humanSide
+	}
+	if err := g.engine.Resign(side); err != nil {
+		g.setNotice(err.Error(), true)
+		return
+	}
+	g.clearSelection()
+	if g.mode == modePvE {
+		g.setNotice("你已认输，电脑获胜", false)
+	} else {
+		g.setNotice(fmt.Sprintf("%s认输，%s获胜", side, side.Opponent()), false)
+	}
+}
+
+func (g *Game) formatMoveNotice(res core.MoveResult) string {
+	mover := res.Record.Piece.Side
+	role := mover.String()
+	if g.mode == modePvE {
+		if mover == g.humanSide {
+			role = "你 · " + mover.String()
+		} else {
+			role = "电脑 · " + mover.String()
+		}
+	}
+
+	msg := fmt.Sprintf("%s %s", role, res.Record.Notation)
+	if !res.Record.Captured.IsEmpty() {
+		msg += fmt.Sprintf("（吃%s）", res.Record.Captured.Name())
+	}
+	if res.Status.IsOver() {
+		if res.Status == core.StatusDraw {
+			return fmt.Sprintf("%s · 和棋（%s）", msg, res.EndReason)
+		}
+		if g.mode == modePvE {
+			if res.Status.Winner() == g.humanSide {
+				return fmt.Sprintf("%s · 你赢了（%s）", msg, res.EndReason)
+			}
+			return fmt.Sprintf("%s · 电脑获胜（%s）", msg, res.EndReason)
+		}
+		return fmt.Sprintf("%s · %s（%s）", msg, res.Status, res.EndReason)
+	}
+	if res.InCheck {
+		return msg + " · 将军！"
+	}
+	return msg
+}
+
+func (g *Game) Draw(screen *ebiten.Image) {
+	snap := g.engine.Snapshot()
+	mx, my := ebiten.CursorPosition()
+
+	g.drawHeader(screen, &snap)
+	g.drawBoard(screen, &snap)
+	g.drawFooter(screen, mx, my)
+
+	if g.showSetup {
+		g.drawSetupOverlay(screen, mx, my)
+	} else if snap.Status.IsOver() {
+		g.drawGameOverOverlay(screen, &snap, mx, my)
+	}
+}
+
+func (g *Game) drawHeader(screen *ebiten.Image, snap *core.Snapshot) {
+	vector.DrawFilledRect(screen, 0, 0, ScreenWidth, headerHeight, colorHeaderBg, false)
+
+	indicatorClr := colorRedAccent
+	statusText := "请选择对局阵营"
+
+	if !g.showSetup || g.hasStartedGame {
+		if snap.Status.IsOver() {
+			switch snap.Status {
+			case core.StatusRedWin:
+				indicatorClr = colorRedAccent
+				if g.mode == modePvE {
+					if g.humanSide == core.Red {
+						statusText = fmt.Sprintf("你赢了（%s）", snap.EndReason)
+					} else {
+						statusText = fmt.Sprintf("电脑胜（%s）", snap.EndReason)
+					}
+				} else {
+					statusText = fmt.Sprintf("红方胜（%s）", snap.EndReason)
+				}
+			case core.StatusBlackWin:
+				indicatorClr = colorBlackAccent
+				if g.mode == modePvE {
+					if g.humanSide == core.Black {
+						statusText = fmt.Sprintf("你赢了（%s）", snap.EndReason)
+					} else {
+						statusText = fmt.Sprintf("电脑胜（%s）", snap.EndReason)
+					}
+				} else {
+					statusText = fmt.Sprintf("黑方胜（%s）", snap.EndReason)
+				}
+			case core.StatusDraw:
+				indicatorClr = colorLastMove
+				statusText = fmt.Sprintf("和棋（%s）", snap.EndReason)
+			}
+		} else {
+			if snap.Turn == core.Black {
+				indicatorClr = colorBlackAccent
+			}
+			if g.mode == modePvE {
+				if snap.Turn == g.humanSide {
+					statusText = fmt.Sprintf("%s走棋（你）", snap.Turn)
+				} else if g.aiFailed {
+					statusText = "电脑落子异常"
+				} else {
+					dots := "."
+					if !g.aiStartedAt.IsZero() {
+						dots = strings.Repeat(".", int(time.Since(g.aiStartedAt).Milliseconds()/350)%3+1)
+					}
+					statusText = fmt.Sprintf("电脑思考中%s", dots)
+				}
+			} else {
+				statusText = fmt.Sprintf("%s走棋", snap.Turn)
+			}
+		}
+	}
+
+	vector.DrawFilledCircle(screen, 26, headerHeight/2, 9, indicatorClr, true)
+	vector.StrokeCircle(screen, 26, headerHeight/2, 9, 1.5, colorTextLight, true)
+	drawTextAligned(screen, statusText, g.assets.fontMedium, 44, headerHeight/2, colorTextLight, text.AlignStart, text.AlignCenter)
+
+	// 将军高亮徽章
+	if !g.showSetup && !snap.Status.IsOver() && snap.InCheck {
+		badgeX := float32(ScreenWidth/2 - 36)
+		badgeY := float32(10)
+		vector.DrawFilledRect(screen, badgeX, badgeY, 72, 28, colorCheckBadge, false)
+		drawTextAligned(screen, "将军！", g.assets.fontSmall, ScreenWidth/2, headerHeight/2, colorTextLight, text.AlignCenter, text.AlignCenter)
+	}
+
+	// 右侧模式与回合信息
+	rightInfo := fmt.Sprintf("第 %d 回合", snap.FullMoveCount)
+	if g.hasStartedGame {
+		if g.mode == modePvE {
+			rightInfo = fmt.Sprintf("人机·%s  第 %d 回合", g.difficulty, snap.FullMoveCount)
+		} else {
+			rightInfo = fmt.Sprintf("双人  第 %d 回合", snap.FullMoveCount)
+		}
+	}
+	drawTextAligned(screen, rightInfo, g.assets.fontSmall, ScreenWidth-18, headerHeight/2, colorTextLight, text.AlignEnd, text.AlignCenter)
+}
+
+func (g *Game) drawBoard(screen *ebiten.Image, snap *core.Snapshot) {
+	vector.DrawFilledRect(screen, 0, headerHeight, ScreenWidth, boardAreaHeight, colorBoardBg, false)
 	op := &ebiten.DrawImageOptions{}
-	winLogoX := g.boardLogicZeroPoint.x + 2*g.gridLength
-	winLogoY := g.boardLogicZeroPoint.y + 3*g.gridLength
-	op.GeoM.Translate(float64(winLogoX), float64(winLogoY))
-	screen.DrawImage(ebitenWinImage, op)
+	op.GeoM.Translate(0, headerHeight)
+	screen.DrawImage(g.assets.board, op)
 
-	//ebitenutil.DebugPrintAt(screen, g.winner, winLogoX+2*g.gridLength, winLogoY+3*g.gridLength)
-
-	f := &text.GoTextFace{
-		Source:    hanziFaceSource,
-		Direction: text.DirectionLeftToRight,
-		Size:      32,
-		//Language:  language.Chinese,
+	// 上一步起点/终点标记
+	if snap.LastMove != nil {
+		fx, fy := coordToScreenCenter(snap.LastMove.Move.From, g.flipped)
+		tx, ty := coordToScreenCenter(snap.LastMove.Move.To, g.flipped)
+		drawCornerBrackets(screen, fx, fy, 26, 9, 2.5, colorLastMove)
+		drawCornerBrackets(screen, tx, ty, 28, 10, 3, colorLastMove)
 	}
-	op2 := &text.DrawOptions{}
-	op2.GeoM.Translate(float64(winLogoX+3*g.gridLength/2), float64(winLogoY+3*g.gridLength))
-	text.Draw(screen, g.winner, f, op2)
 
-	//绘制再来一次按钮
-	onceAgainBtn := &onceAgainBtn{
-		image:      ebitenOnceAgainBtnImage,
-		alphaImage: ebitenOnceAgainBtnAlphaImage,
-		x:          g.boardLogicZeroPoint.x + 3*g.gridLength,
-		y:          g.boardLogicZeroPoint.y + 7*g.gridLength,
+	// 若当前方被将军，在己方将/帅外围绘制红色警示圈
+	if snap.InCheck {
+		if genPos, ok := snap.Board.FindGeneral(snap.Turn); ok {
+			gx, gy := coordToScreenCenter(genPos, g.flipped)
+			vector.StrokeCircle(screen, float32(gx), float32(gy), 29, 3.5, colorCheckWarning, true)
+		}
 	}
-	onceAgainBtn.Draw(screen, 1)
 
+	// 直接根据核心层棋盘状态绘制全部存活棋子
+	for y := 0; y < core.BoardRows; y++ {
+		for x := 0; x < core.BoardCols; x++ {
+			piece := snap.Board[y][x]
+			if piece.IsEmpty() {
+				continue
+			}
+			asset := g.assets.pieces[piece]
+			if asset == nil {
+				continue
+			}
+			cx, cy := coordToScreenCenter(core.Coord{X: x, Y: y}, g.flipped)
+
+			pOp := &ebiten.DrawImageOptions{}
+			pOp.GeoM.Translate(float64(cx-asset.w/2), float64(cy-asset.h/2))
+			screen.DrawImage(asset.img, pOp)
+		}
+	}
+
+	// 选中棋子高亮框 + 合法落点提示
+	if g.selected != nil {
+		sx, sy := coordToScreenCenter(*g.selected, g.flipped)
+		vector.StrokeCircle(screen, float32(sx), float32(sy), 28, 3, colorSelected, true)
+		drawCornerBrackets(screen, sx, sy, 30, 10, 2.5, colorSelected)
+
+		for _, target := range g.legalTargets {
+			tx, ty := coordToScreenCenter(target, g.flipped)
+			if snap.Board.At(target).IsEmpty() {
+				vector.DrawFilledCircle(screen, float32(tx), float32(ty), 8, colorLegalDot, true)
+			} else {
+				vector.StrokeCircle(screen, float32(tx), float32(ty), 28, 3.5, colorCaptureRing, true)
+			}
+		}
+	}
+}
+
+func (g *Game) drawFooter(screen *ebiten.Image, mx, my int) {
+	footerTop := float32(headerHeight + boardAreaHeight)
+	vector.DrawFilledRect(screen, 0, footerTop, ScreenWidth, footerHeight, colorFooterBg, false)
+	vector.StrokeLine(screen, 0, footerTop, ScreenWidth, footerTop, 1.5, colorDivider, false)
+
+	noticeClr := colorTextDark
+	if g.noticeIsErr {
+		noticeClr = colorRedAccent
+	}
+	drawTextAligned(screen, g.notice, g.assets.fontSmall, ScreenWidth/2, float64(footerTop)+20, noticeClr, text.AlignCenter, text.AlignCenter)
+
+	for _, btn := range []*uiButton{g.btnUndo, g.btnFlip, g.btnResign, g.btnReset} {
+		btn.Draw(screen, g.assets.fontSmall, !g.showSetup && btn.Contains(mx, my))
+	}
+}
+
+func (g *Game) drawSetupOverlay(screen *ebiten.Image, mx, my int) {
+	vector.DrawFilledRect(screen, 0, headerHeight, ScreenWidth, boardAreaHeight, colorOverlayMask, false)
+
+	cardW := float32(376)
+	cardH := float32(316)
+	cardX := (float32(ScreenWidth) - cardW) / 2
+	cardY := float32(headerHeight) + (float32(boardAreaHeight)-cardH)/2
+
+	vector.DrawFilledRect(screen, cardX, cardY, cardW, cardH, colorOverlayCardBg, false)
+	vector.StrokeRect(screen, cardX, cardY, cardW, cardH, 3, colorOverlayBorder, false)
+
+	cx := float64(ScreenWidth) / 2
+	drawTextAligned(screen, "中国象棋", g.assets.fontLarge, cx, float64(cardY)+42, colorTextDark, text.AlignCenter, text.AlignCenter)
+	drawTextAligned(screen, "选择电脑难度并执子开局", g.assets.fontSmall, cx, float64(cardY)+82, colorTextMuted, text.AlignCenter, text.AlignCenter)
+
+	// 难度选择按钮
+	for _, btn := range []*uiButton{g.btnDiffEasy, g.btnDiffNormal, g.btnDiffHard} {
+		btn.Draw(screen, g.assets.fontSmall, btn.Contains(mx, my))
+	}
+
+	// 执红 / 执黑主按钮
+	g.btnPickRed.Draw(screen, g.assets.fontMedium, g.btnPickRed.Contains(mx, my))
+	g.btnPickBlack.Draw(screen, g.assets.fontMedium, g.btnPickBlack.Contains(mx, my))
+
+	// 双人同屏 / 返回对局
+	g.btnPickPvP.Draw(screen, g.assets.fontSmall, g.btnPickPvP.Contains(mx, my))
+	if g.btnSetupBack.enabled {
+		g.btnSetupBack.Draw(screen, g.assets.fontSmall, g.btnSetupBack.Contains(mx, my))
+	}
+}
+
+func (g *Game) drawGameOverOverlay(screen *ebiten.Image, snap *core.Snapshot, mx, my int) {
+	vector.DrawFilledRect(screen, 0, headerHeight, ScreenWidth, boardAreaHeight, colorOverlayMask, false)
+
+	cardW := float32(356)
+	cardH := float32(188)
+	cardX := (float32(ScreenWidth) - cardW) / 2
+	cardY := float32(headerHeight) + (float32(boardAreaHeight)-cardH)/2
+
+	vector.DrawFilledRect(screen, cardX, cardY, cardW, cardH, colorOverlayCardBg, false)
+	vector.StrokeRect(screen, cardX, cardY, cardW, cardH, 3, colorOverlayBorder, false)
+
+	title := "对局结束"
+	titleClr := colorTextDark
+	switch snap.Status {
+	case core.StatusRedWin:
+		titleClr = colorRedAccent
+		if g.mode == modePvE {
+			if g.humanSide == core.Red {
+				title = "你赢了！"
+			} else {
+				title = "电脑获胜"
+			}
+		} else {
+			title = "红方获胜"
+		}
+	case core.StatusBlackWin:
+		titleClr = colorBlackAccent
+		if g.mode == modePvE {
+			if g.humanSide == core.Black {
+				title = "你赢了！"
+			} else {
+				title = "电脑获胜"
+			}
+		} else {
+			title = "黑方获胜"
+		}
+	case core.StatusDraw:
+		title = "双方和棋"
+		titleClr = colorLastMove
+	}
+
+	cx := float64(ScreenWidth) / 2
+	drawTextAligned(screen, title, g.assets.fontLarge, cx, float64(cardY)+46, titleClr, text.AlignCenter, text.AlignCenter)
+	drawTextAligned(screen, snap.EndReason.String(), g.assets.fontMedium, cx, float64(cardY)+88, colorTextMuted, text.AlignCenter, text.AlignCenter)
+
+	g.btnOverlayAgain.Draw(screen, g.assets.fontSmall, g.btnOverlayAgain.Contains(mx, my))
+	g.btnOverlaySetup.Draw(screen, g.assets.fontSmall, g.btnOverlaySetup.Contains(mx, my))
+	g.btnOverlayUndo.Draw(screen, g.assets.fontSmall, g.btnOverlayUndo.Contains(mx, my))
+}
+
+// coordToScreenCenter 将核心层逻辑坐标映射为棋盘交叉点的屏幕中心像素坐标。
+func coordToScreenCenter(c core.Coord, flipped bool) (px, py int) {
+	col := c.X
+	row := (core.BoardRows - 1) - c.Y
+	if flipped {
+		col = (core.BoardCols - 1) - c.X
+		row = c.Y
+	}
+	return boardOriginX + col*gridSize, boardOriginY + row*gridSize
+}
+
+// screenToNearestCoord 将棋盘区域内的屏幕坐标映射为最近的逻辑交叉点（包含外缘半格点击容差）。
+func screenToNearestCoord(mx, my int, flipped bool) (core.Coord, bool) {
+	minX := boardOriginX - gridSize/2
+	maxX := boardOriginX + (core.BoardCols-1)*gridSize + gridSize/2
+	minY := boardOriginY - gridSize/2
+	maxY := boardOriginY + (core.BoardRows-1)*gridSize + gridSize/2
+
+	if mx < minX || mx >= maxX || my < minY || my >= maxY {
+		return core.Coord{}, false
+	}
+
+	col := (mx - minX) / gridSize
+	row := (my - minY) / gridSize
+	if col < 0 || col >= core.BoardCols || row < 0 || row >= core.BoardRows {
+		return core.Coord{}, false
+	}
+
+	if flipped {
+		return core.Coord{X: (core.BoardCols - 1) - col, Y: row}, true
+	}
+	return core.Coord{X: col, Y: (core.BoardRows - 1) - row}, true
+}
+
+// hitBoard 结合棋盘半格容差与棋子真实 Alpha 掩码判定点击命中的逻辑坐标。
+func (g *Game) hitBoard(mx, my int, board *core.Board) (core.Coord, bool) {
+	coord, ok := screenToNearestCoord(mx, my, g.flipped)
+	if !ok {
+		return core.Coord{}, false
+	}
+
+	cx, cy := coordToScreenCenter(coord, g.flipped)
+	piece := board.At(coord)
+	if !piece.IsEmpty() && g.assets != nil {
+		if asset := g.assets.pieces[piece]; asset != nil {
+			if asset.HitTest(mx-(cx-asset.w/2), my-(cy-asset.h/2)) {
+				return coord, true
+			}
+			return core.Coord{}, false
+		}
+	}
+
+	dx := mx - cx
+	dy := my - cy
+	if dx*dx+dy*dy <= emptyHitDist*emptyHitDist {
+		return coord, true
+	}
+	return core.Coord{}, false
 }
