@@ -4,3 +4,8 @@
 .vscode
 .*.log
 *.swp
+
+# Build outputs
+/xiangqi
+xiangqi_*
+*.exe
