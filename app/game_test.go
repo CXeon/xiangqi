@@ -6,6 +6,7 @@ import (
 	_ "image/png"
 	"testing"
 
+	"github.com/CXeon/xiangqi/ai"
 	"github.com/CXeon/xiangqi/assets"
 	"github.com/CXeon/xiangqi/core"
 )
@@ -26,24 +27,20 @@ func TestCoordinateRoundTrip(t *testing.T) {
 }
 
 func TestEdgeToleranceAndOutOfBounds(t *testing.T) {
-	// 左上角棋子中心为 (32, 80)，点击其外缘偏左位置 (10, 62) 仍应命中 (0, 9)
 	got, ok := screenToNearestCoord(10, 62, false)
 	if !ok || got != (core.Coord{X: 0, Y: 9}) {
 		t.Fatalf("edge click got (%v, %v), want ({0 9}, true)", got, ok)
 	}
 
-	// 顶部标题栏区域不应命中棋盘
 	if _, ok := screenToNearestCoord(100, headerHeight-1, false); ok {
 		t.Fatalf("header click should not hit board")
 	}
-	// 底部操作栏区域不应命中棋盘
 	if _, ok := screenToNearestCoord(100, headerHeight+boardAreaHeight, false); ok {
 		t.Fatalf("footer click should not hit board")
 	}
 }
 
 func TestExtractAlphaMaskRegression(t *testing.T) {
-	// 回归测试：确保透明圆角区域 Alpha 为 0，中心棋子区域 Alpha > 0（修复原 bXxx.At Bug）
 	pieceAssets := [][]byte{
 		assets.BlackJu,
 		assets.RedJu,
@@ -80,5 +77,66 @@ func TestUIButtonContains(t *testing.T) {
 	btn.enabled = false
 	if btn.Contains(50, 40) {
 		t.Errorf("disabled button should not accept hits")
+	}
+}
+
+func TestPvESideSelectionAndUndoRules(t *testing.T) {
+	g := &Game{
+		engine:     core.NewGame(),
+		mode:       modePvE,
+		humanSide:  core.Red,
+		difficulty: ai.LevelEasy,
+		aiEngine:   ai.NewEngine(ai.LevelEasy),
+		showSetup:  true,
+	}
+	g.initButtons()
+	defer g.Close()
+
+	// 选择执红先行：红在下，不翻转，立即轮到玩家
+	g.startPvEGame(core.Red)
+	if g.flipped || g.humanSide != core.Red || g.showSetup {
+		t.Fatalf("unexpected Red PvE state: flipped=%v side=%v showSetup=%v", g.flipped, g.humanSide, g.showSetup)
+	}
+	if !g.isHumanTurn(g.engine.Turn()) {
+		t.Fatalf("expected human turn immediately after picking Red")
+	}
+
+	// 玩家走一步 + 电脑走一步，悔棋应连撤两步回到玩家（红方）回合
+	if _, err := g.engine.ApplyUCCI("h2e2"); err != nil {
+		t.Fatalf("ApplyUCCI h2e2: %v", err)
+	}
+	if _, err := g.engine.ApplyUCCI("h9g7"); err != nil {
+		t.Fatalf("ApplyUCCI h9g7: %v", err)
+	}
+	g.handleUndo()
+	if g.engine.Turn() != core.Red || len(g.engine.History()) != 0 {
+		t.Fatalf("after PvE undo: turn=%v history=%d, want Red / 0", g.engine.Turn(), len(g.engine.History()))
+	}
+
+	// 选择执黑后行：自动翻转棋盘（黑在下），且在电脑仅走第 1 步时不允许悔棋
+	g.startPvEGame(core.Black)
+	g.cancelAITurn() // 测试中不等待异步协程，手动模拟电脑开局一步
+	if !g.flipped || g.humanSide != core.Black {
+		t.Fatalf("expected flipped=true and humanSide=Black")
+	}
+	if _, err := g.engine.ApplyUCCI("h2e2"); err != nil {
+		t.Fatalf("ApplyUCCI h2e2: %v", err)
+	}
+	snap := g.engine.Snapshot()
+	if g.canUndo(&snap) {
+		t.Fatalf("Black player should not be able to undo AI's opening move before moving")
+	}
+
+	// 玩家黑方走一步后即可悔棋回到黑方回合
+	if _, err := g.engine.ApplyUCCI("h9g7"); err != nil {
+		t.Fatalf("ApplyUCCI h9g7: %v", err)
+	}
+	snap = g.engine.Snapshot()
+	if !g.canUndo(&snap) {
+		t.Fatalf("Black player should be able to undo after making a move")
+	}
+	g.handleUndo()
+	if g.engine.Turn() != core.Black || len(g.engine.History()) != 1 {
+		t.Fatalf("after Black undo: turn=%v history=%d, want Black / 1", g.engine.Turn(), len(g.engine.History()))
 	}
 }

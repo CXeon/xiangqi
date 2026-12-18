@@ -17,7 +17,9 @@ var (
 	colorTextMuted   = color.RGBA{R: 120, G: 96, B: 78, A: 255}
 	colorTextLight   = color.RGBA{R: 255, G: 248, B: 236, A: 255}
 	colorRedAccent   = color.RGBA{R: 185, G: 28, B: 28, A: 255}
-	colorBlackAccent = color.RGBA{R: 34, G: 34, B: 34, A: 255}
+	colorRedHover    = color.RGBA{R: 208, G: 44, B: 44, A: 255}
+	colorBlackAccent = color.RGBA{R: 38, G: 38, B: 38, A: 255}
+	colorBlackHover  = color.RGBA{R: 64, G: 64, B: 64, A: 255}
 	colorCheckBadge  = color.RGBA{R: 211, G: 47, B: 47, A: 255}
 
 	colorSelected     = color.RGBA{R: 25, G: 118, B: 210, A: 235}
@@ -28,12 +30,25 @@ var (
 
 	colorBtnBg         = color.RGBA{R: 121, G: 85, B: 72, A: 255}
 	colorBtnHover      = color.RGBA{R: 141, G: 100, B: 85, A: 255}
+	colorBtnSecondary  = color.RGBA{R: 224, G: 208, B: 182, A: 255}
+	colorBtnSecHover   = color.RGBA{R: 210, G: 190, B: 160, A: 255}
+	colorBtnActive     = color.RGBA{R: 158, G: 96, B: 50, A: 255}
 	colorBtnDisabled   = color.RGBA{R: 196, G: 184, B: 168, A: 255}
 	colorBtnBorder     = color.RGBA{R: 78, G: 52, B: 46, A: 255}
 	colorBtnTextDis    = color.RGBA{R: 138, G: 124, B: 112, A: 255}
-	colorOverlayMask   = color.RGBA{R: 20, G: 14, B: 10, A: 140}
-	colorOverlayCardBg = color.RGBA{R: 250, G: 242, B: 226, A: 248}
+	colorOverlayMask   = color.RGBA{R: 20, G: 14, B: 10, A: 150}
+	colorOverlayCardBg = color.RGBA{R: 250, G: 242, B: 226, A: 250}
 	colorOverlayBorder = color.RGBA{R: 121, G: 85, B: 72, A: 255}
+)
+
+type buttonStyle uint8
+
+const (
+	btnStyleDefault buttonStyle = iota
+	btnStyleRed
+	btnStyleBlack
+	btnStyleSecondary
+	btnStyleActive
 )
 
 type uiButton struct {
@@ -43,6 +58,7 @@ type uiButton struct {
 	h       int
 	label   string
 	enabled bool
+	style   buttonStyle
 }
 
 func (b *uiButton) Contains(mx, my int) bool {
@@ -55,15 +71,41 @@ func (b *uiButton) Contains(mx, my int) bool {
 func (b *uiButton) Draw(screen *ebiten.Image, face *text.GoTextFace, hovered bool) {
 	bg := colorBtnBg
 	txtClr := colorTextLight
+	border := colorBtnBorder
+
 	if !b.enabled {
 		bg = colorBtnDisabled
 		txtClr = colorBtnTextDis
-	} else if hovered {
-		bg = colorBtnHover
+	} else {
+		switch b.style {
+		case btnStyleRed:
+			bg = colorRedAccent
+			if hovered {
+				bg = colorRedHover
+			}
+		case btnStyleBlack:
+			bg = colorBlackAccent
+			if hovered {
+				bg = colorBlackHover
+			}
+		case btnStyleSecondary:
+			bg = colorBtnSecondary
+			txtClr = colorTextDark
+			if hovered {
+				bg = colorBtnSecHover
+			}
+		case btnStyleActive:
+			bg = colorBtnActive
+			txtClr = colorTextLight
+		default:
+			if hovered {
+				bg = colorBtnHover
+			}
+		}
 	}
 
 	vector.DrawFilledRect(screen, float32(b.x), float32(b.y), float32(b.w), float32(b.h), bg, false)
-	vector.StrokeRect(screen, float32(b.x), float32(b.y), float32(b.w), float32(b.h), 1.5, colorBtnBorder, false)
+	vector.StrokeRect(screen, float32(b.x), float32(b.y), float32(b.w), float32(b.h), 1.5, border, false)
 	drawTextAligned(
 		screen,
 		b.label,
