@@ -31,7 +31,7 @@ var (
 	BlackZu []byte //黑卒文件
 
 	//go:embed red_shuai.png
-	RedJiang []byte //红帅文件
+	RedShuai []byte //红帅文件
 
 	//go:embed red_ju.png
 	RedJu []byte //红车文件
