@@ -258,3 +258,29 @@ func TestIsAttackedMatchesCanPseudoMove(t *testing.T) {
 		}
 	}
 }
+
+func TestPerftInitialPosition(t *testing.T) {
+	var perft func(b *Board, side Side, depth int) int
+	perft = func(b *Board, side Side, depth int) int {
+		moves := AllLegalMoves(b, side)
+		if depth == 1 {
+			return len(moves)
+		}
+		total := 0
+		for _, m := range moves {
+			next := *b
+			next[m.To.Y][m.To.X] = next[m.From.Y][m.From.X]
+			next[m.From.Y][m.From.X] = Piece{}
+			total += perft(&next, side.Opponent(), depth-1)
+		}
+		return total
+	}
+
+	b := NewInitialBoard()
+	if got := perft(&b, Red, 1); got != 44 {
+		t.Fatalf("Perft(1) = %d, want 44", got)
+	}
+	if got := perft(&b, Red, 2); got != 1920 {
+		t.Fatalf("Perft(2) = %d, want 1920", got)
+	}
+}

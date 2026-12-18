@@ -63,6 +63,9 @@ func ParseFEN(fen string) (b Board, turn Side, halfMoveClock, fullMoveCount int,
 			ch := rank[i]
 			if ch >= '1' && ch <= '9' {
 				x += int(ch - '0')
+				if x > BoardCols {
+					return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 第 %d 行列数超界", ErrInvalidFEN, y)
+				}
 				continue
 			}
 			piece, ok := pieceFromFENChar(ch)
@@ -94,6 +97,13 @@ func ParseFEN(fen string) (b Board, turn Side, halfMoveClock, fullMoveCount int,
 		turn = Black
 	default:
 		return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 无效行棋方 %q", ErrInvalidFEN, fields[1])
+	}
+
+	if len(fields) >= 3 && fields[2] != "-" {
+		return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 无效字段 %q", ErrInvalidFEN, fields[2])
+	}
+	if len(fields) >= 4 && fields[3] != "-" {
+		return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 无效字段 %q", ErrInvalidFEN, fields[3])
 	}
 
 	halfMoveClock = 0

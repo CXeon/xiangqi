@@ -423,7 +423,11 @@ func (g *Game) restartCurrentMode() {
 }
 
 func (g *Game) openSetupModal() {
-	g.clearSelection()
+	if g.selected != nil {
+		g.clearSelection()
+		snap := g.engine.Snapshot()
+		g.restoreIdleNotice(&snap)
+	}
 	g.setupDifficulty = g.difficulty
 	g.showSetup = true
 }

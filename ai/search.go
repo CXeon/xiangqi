@@ -117,7 +117,8 @@ func (e *Engine) ChooseMove(ctx context.Context, board core.Board, side core.Sid
 	}
 
 	// 迭代加深：从深度 1 逐层深入到 cfg.maxDepth，每层完成后更新最优着法。
-	// 若时间预算耗尽，保留上一层已完整搜索出的最优结果；若外部 ctx 取消，直接返回取消错误。
+	// 预先按静态启发排序，即便极端情况下第 1 层被超时打断，兜底着法也是最优候选。
+	orderMoves(&board, moves, core.Move{}, false, core.Move{})
 	bestMove := moves[0]
 	var lastRootScores []scoredMove
 

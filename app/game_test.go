@@ -116,6 +116,16 @@ func TestPvESideSelectionAndUndoRules(t *testing.T) {
 		t.Fatalf("notice should reset after clearing selection")
 	}
 
+	// 选中棋子后打开“新局”弹窗再关闭，不应残留“已选中”提示文字
+	sel := core.Coord{X: 7, Y: 2}
+	g.selected = &sel
+	g.setNotice("已选中 炮，请选择目标落点", false)
+	g.openSetupModal()
+	if g.selected != nil || g.notice == "已选中 炮，请选择目标落点" {
+		t.Fatalf("openSetupModal should clear selection and reset stale notice, got selected=%v notice=%q", g.selected, g.notice)
+	}
+	g.showSetup = false
+
 	// 中途打开新局弹窗改选难度后点“返回对局”，不应修改当前对局难度
 	g.openSetupModal()
 	g.setupDifficulty = ai.LevelHard

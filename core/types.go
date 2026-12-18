@@ -199,10 +199,10 @@ func ParseUCCI(s string) (Move, error) {
 	if len(s) != 4 {
 		return Move{}, fmt.Errorf("%w: %q", ErrInvalidMoveFormat, s)
 	}
-	fromX := int(s[0] - 'a')
-	fromY := int(s[1] - '0')
-	toX := int(s[2] - 'a')
-	toY := int(s[3] - '0')
+	fromX := int(s[0]) - 'a'
+	fromY := int(s[1]) - '0'
+	toX := int(s[2]) - 'a'
+	toY := int(s[3]) - '0'
 	m := Move{
 		From: Coord{X: fromX, Y: fromY},
 		To:   Coord{X: toX, Y: toY},
