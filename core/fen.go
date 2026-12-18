@@ -54,6 +54,8 @@ func ParseFEN(fen string) (b Board, turn Side, halfMoveClock, fullMoveCount int,
 		return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 行数应为 %d，实际 %d", ErrInvalidFEN, BoardRows, len(ranks))
 	}
 
+	redGenerals := 0
+	blackGenerals := 0
 	for rowIdx, rank := range ranks {
 		y := BoardRows - 1 - rowIdx
 		x := 0
@@ -69,6 +71,13 @@ func ParseFEN(fen string) (b Board, turn Side, halfMoveClock, fullMoveCount int,
 			}
 			if x >= BoardCols {
 				return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 第 %d 行列数超界", ErrInvalidFEN, y)
+			}
+			if piece.Type == General {
+				if piece.Side == Red {
+					redGenerals++
+				} else {
+					blackGenerals++
+				}
 			}
 			b[y][x] = piece
 			x++
@@ -102,11 +111,11 @@ func ParseFEN(fen string) (b Board, turn Side, halfMoveClock, fullMoveCount int,
 		}
 	}
 
-	if _, ok := b.FindGeneral(Red); !ok {
-		return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 缺少红帅", ErrInvalidFEN)
+	if redGenerals != 1 {
+		return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 红帅数量应为 1，实际 %d", ErrInvalidFEN, redGenerals)
 	}
-	if _, ok := b.FindGeneral(Black); !ok {
-		return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 缺少黑将", ErrInvalidFEN)
+	if blackGenerals != 1 {
+		return Board{}, SideNone, 0, 0, fmt.Errorf("%w: 黑将数量应为 1，实际 %d", ErrInvalidFEN, blackGenerals)
 	}
 
 	return b, turn, halfMoveClock, fullMoveCount, nil

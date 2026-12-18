@@ -135,3 +135,26 @@ func TestChooseMoveContextCancel(t *testing.T) {
 		t.Errorf("expected context.Canceled, got %v", err)
 	}
 }
+
+func TestChooseMoveDoesNotBlunderIntoMateViaRepetition(t *testing.T) {
+	// 回归测试：黑方子力落后（红方多一炮），若历史中已出现过“黑车在 a2、红方走棋可一步 a7a9 绝杀”的局面，
+	// 再次轮到黑方时，绝不能因为重复局面截断产生虚假 +20 而走回 a3a2 送死，必须走 a3a7 吃车解杀。
+	g, err := core.NewGameFromFEN("4k4/1R7/R8/9/9/9/r8/9/4A4/4K2C1 b - - 0 1")
+	if err != nil {
+		t.Fatalf("NewGameFromFEN: %v", err)
+	}
+	for _, ucci := range []string{"a3a2", "b8c8", "a2a3", "c8b8"} {
+		if _, err := g.ApplyUCCI(ucci); err != nil {
+			t.Fatalf("ApplyUCCI(%s): %v", ucci, err)
+		}
+	}
+
+	engine := NewEngine(LevelNormal)
+	move, err := engine.ChooseMove(context.Background(), g.Board(), g.Turn(), g.History())
+	if err != nil {
+		t.Fatalf("ChooseMove: %v", err)
+	}
+	if move.UCCI() != "a3a7" {
+		t.Errorf("expected Black to capture a3a7 instead of repeating a3a2 into mate, got %s", move.UCCI())
+	}
+}

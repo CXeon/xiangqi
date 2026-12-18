@@ -82,12 +82,12 @@ func TestUIButtonContains(t *testing.T) {
 
 func TestPvESideSelectionAndUndoRules(t *testing.T) {
 	g := &Game{
-		engine:     core.NewGame(),
-		mode:       modePvE,
-		humanSide:  core.Red,
-		difficulty: ai.LevelEasy,
-		aiEngine:   ai.NewEngine(ai.LevelEasy),
-		showSetup:  true,
+		engine:          core.NewGame(),
+		mode:            modePvE,
+		humanSide:       core.Red,
+		difficulty:      ai.LevelEasy,
+		setupDifficulty: ai.LevelEasy,
+		showSetup:       true,
 	}
 	g.initButtons()
 	defer g.Close()
@@ -99,6 +99,14 @@ func TestPvESideSelectionAndUndoRules(t *testing.T) {
 	}
 	if !g.isHumanTurn(g.engine.Turn()) {
 		t.Fatalf("expected human turn immediately after picking Red")
+	}
+
+	// 中途打开新局弹窗改选难度后点“返回对局”，不应修改当前对局难度
+	g.openSetupModal()
+	g.setupDifficulty = ai.LevelHard
+	g.showSetup = false
+	if g.difficulty != ai.LevelEasy {
+		t.Fatalf("difficulty mutated after closing setup modal: got %v, want Easy", g.difficulty)
 	}
 
 	// 玩家走一步 + 电脑走一步，悔棋应连撤两步回到玩家（红方）回合

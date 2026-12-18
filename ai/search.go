@@ -102,13 +102,12 @@ func (e *Engine) ChooseMove(ctx context.Context, board core.Board, side core.Sid
 	}
 
 	cfg := configForDifficulty(e.difficulty)
-	visited := buildVisitedCounts(board, history)
+	visited := buildVisitedCounts(board, side, history)
 
 	searchCtx, cancel := context.WithTimeout(ctx, cfg.timeBudget)
 	defer cancel()
 
 	s := &searcher{
-		parentCtx:  ctx,
 		ctx:        searchCtx,
 		useQuiesce: cfg.useQuiesce,
 		visited:    visited,
@@ -151,9 +150,12 @@ func (e *Engine) ChooseMove(ctx context.Context, board core.Board, side core.Sid
 				}
 			}
 
-			s.visited[next]++
+			nextKey := posKey{board: next, side: side.Opponent()}
+			prevRepeats := s.visited[nextKey]
+
+			s.visited[nextKey]++
 			score, stop := s.negamax(&next, side.Opponent(), depth-1, 1, -infScore, -rootAlpha)
-			s.visited[next]--
+			s.visited[nextKey]--
 
 			if stop {
 				aborted = true
@@ -161,9 +163,9 @@ func (e *Engine) ChooseMove(ctx context.Context, board core.Board, side core.Sid
 			}
 			score = -score
 
-			// 若该步走完直接回到已出现过的局面，施加惩罚以防电脑死循环长捉/空转
-			if s.visited[next] >= 1 && score > -mateScore/2 && score < mateScore/2 {
-				score -= 35 * s.visited[next]
+			// 若该步走完直接回到历史中已出现过的同手局面，施加轻度惩罚以防空转，但不掩盖杀棋/防杀判断
+			if prevRepeats >= 1 && score > -mateScore/2 && score < mateScore/2 {
+				score -= 35 * prevRepeats
 			}
 
 			if score > rootAlpha {
@@ -220,16 +222,20 @@ func (e *Engine) ChooseMove(ctx context.Context, board core.Board, side core.Sid
 	return bestMove, nil
 }
 
+type posKey struct {
+	board core.Board
+	side  core.Side
+}
+
 type scoredMove struct {
 	move  core.Move
 	score int
 }
 
 type searcher struct {
-	parentCtx  context.Context
 	ctx        context.Context
 	useQuiesce bool
-	visited    map[core.Board]int
+	visited    map[posKey]int
 	killers    [maxSearchPly]core.Move
 	nodes      int
 }
@@ -247,9 +253,13 @@ func (s *searcher) negamax(b *core.Board, side core.Side, depth, ply, alpha, bet
 		return 0, true
 	}
 
-	// 搜索路径中的重复局面按轻度劣势折算，避免无意义往返
-	if ply > 0 && s.visited[*b] >= 2 {
-		return -20, false
+	// 仅在真正形成三次同手循环时截断，避免 2 次重复误截断真实战术或反转正负号；
+	// 若当前方正被将军，说明对手构成长将（象棋规则长将判负），当前方大优。
+	if ply > 0 && s.visited[posKey{board: *b, side: side}] >= 3 {
+		if b.IsInCheck(side) {
+			return mateScore/2 - ply, false
+		}
+		return 0, false
 	}
 
 	if depth <= 0 || ply >= maxSearchPly-1 {
@@ -272,10 +282,11 @@ func (s *searcher) negamax(b *core.Board, side core.Side, depth, ply, alpha, bet
 		isCapture := !b[m.To.Y][m.To.X].IsEmpty()
 		next := *b
 		applyOnBoard(&next, m)
+		nextKey := posKey{board: next, side: side.Opponent()}
 
-		s.visited[next]++
+		s.visited[nextKey]++
 		score, aborted := s.negamax(&next, side.Opponent(), depth-1, ply+1, -beta, -alpha)
-		s.visited[next]--
+		s.visited[nextKey]--
 
 		if aborted {
 			return 0, true
@@ -318,6 +329,9 @@ func (s *searcher) quiesce(b *core.Board, side core.Side, ply, qDepth, alpha, be
 			return alpha, false
 		}
 	} else if qDepth >= maxQDepth || ply >= maxSearchPly-1 {
+		if !core.HasAnyLegalMove(b, side) {
+			return -mateScore + ply, false
+		}
 		return Evaluate(b, side), false
 	}
 
@@ -375,15 +389,15 @@ func applyOnBoard(b *core.Board, m core.Move) {
 	b[m.From.Y][m.From.X] = core.Piece{}
 }
 
-func buildVisitedCounts(current core.Board, history []core.MoveRecord) map[core.Board]int {
-	counts := make(map[core.Board]int, len(history)+8)
-	counts[current] = 1
+func buildVisitedCounts(current core.Board, currentTurn core.Side, history []core.MoveRecord) map[posKey]int {
+	counts := make(map[posKey]int, len(history)+8)
+	counts[posKey{board: current, side: currentTurn}] = 1
 	cur := current
 	for i := len(history) - 1; i >= 0; i-- {
 		rec := history[i]
 		cur.Set(rec.Move.From, rec.Piece)
 		cur.Set(rec.Move.To, rec.Captured)
-		counts[cur]++
+		counts[posKey{board: cur, side: rec.Piece.Side}]++
 	}
 	return counts
 }

@@ -102,7 +102,7 @@ func canPseudoMove(b *Board, from, to Coord) error {
 		if adx != 2 || ady != 2 {
 			return ErrIllegalMove
 		}
-		if hasCrossedRiver(to, piece.Side) {
+		if hasCrossedRiver(from, piece.Side) || hasCrossedRiver(to, piece.Side) {
 			return ErrIllegalMove
 		}
 		eye := Coord{X: from.X + dx/2, Y: from.Y + dy/2}

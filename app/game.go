@@ -49,12 +49,12 @@ type Game struct {
 	engine *core.Game
 	assets *Assets
 
-	mode           gameMode
-	humanSide      core.Side
-	difficulty     ai.Difficulty
-	aiEngine       *ai.Engine
-	showSetup      bool
-	hasStartedGame bool
+	mode            gameMode
+	humanSide       core.Side
+	difficulty      ai.Difficulty
+	setupDifficulty ai.Difficulty
+	showSetup       bool
+	hasStartedGame  bool
 
 	flipped      bool
 	selected     *core.Coord
@@ -64,6 +64,7 @@ type Game struct {
 
 	// 异步电脑思考状态（仅在 Ebiten 主循环线程读写，后台协程只读值拷贝盘面）
 	aiThinking    bool
+	aiFailed      bool
 	aiCancel      context.CancelFunc
 	aiGen         uint64
 	aiStartedAt   time.Time
@@ -99,14 +100,14 @@ func NewGame() (*Game, error) {
 	}
 
 	g := &Game{
-		engine:     core.NewGame(),
-		assets:     res,
-		mode:       modePvE,
-		humanSide:  core.Red,
-		difficulty: ai.LevelNormal,
-		aiEngine:   ai.NewEngine(ai.LevelNormal),
-		showSetup:  true,
-		notice:     "请选择执红先行或执黑后行，开始人机对弈",
+		engine:          core.NewGame(),
+		assets:          res,
+		mode:            modePvE,
+		humanSide:       core.Red,
+		difficulty:      ai.LevelNormal,
+		setupDifficulty: ai.LevelNormal,
+		showSetup:       true,
+		notice:          "请选择执红先行或执黑后行，开始人机对弈",
 	}
 	g.initButtons()
 	return g, nil
@@ -179,7 +180,7 @@ func (g *Game) Update() error {
 	g.syncButtonStates(&snap)
 
 	// 2. 若当前轮到电脑行棋且未在弹窗中，自动启动异步思考
-	if !g.showSetup && g.mode == modePvE && !snap.Status.IsOver() && snap.Turn != g.humanSide && !g.aiThinking {
+	if !g.showSetup && g.mode == modePvE && !snap.Status.IsOver() && snap.Turn != g.humanSide && !g.aiThinking && !g.aiFailed {
 		g.startAITurn()
 	}
 
@@ -285,7 +286,12 @@ func (g *Game) Update() error {
 			return nil
 		}
 		g.clearSelection()
+		g.aiFailed = false
 		g.setNotice(g.formatMoveNotice(res), false)
+		// 玩家落子后同帧立即启动电脑思考，避免首帧出现空白或思考计时抖动
+		if g.mode == modePvE && !res.Status.IsOver() && res.NextTurn != g.humanSide {
+			g.startAITurn()
+		}
 	}
 
 	return nil
@@ -315,11 +321,11 @@ func (g *Game) syncButtonStates(snap *core.Snapshot) {
 	g.btnResign.enabled = !g.showSetup && !snap.Status.IsOver()
 	g.btnOverlayUndo.enabled = g.canUndo(snap)
 
-	// 难度高亮态
+	// 难度高亮态（反映弹窗内的暂选难度，不干扰当前进行中对局）
 	g.btnDiffEasy.style = btnStyleSecondary
 	g.btnDiffNormal.style = btnStyleSecondary
 	g.btnDiffHard.style = btnStyleSecondary
-	switch g.difficulty {
+	switch g.setupDifficulty {
 	case ai.LevelEasy:
 		g.btnDiffEasy.style = btnStyleActive
 	case ai.LevelNormal:
@@ -350,25 +356,22 @@ func (g *Game) syncButtonStates(snap *core.Snapshot) {
 func (g *Game) handleSetupClick(mx, my int) {
 	switch {
 	case g.btnDiffEasy.Contains(mx, my):
-		g.setDifficulty(ai.LevelEasy)
+		g.setupDifficulty = ai.LevelEasy
 	case g.btnDiffNormal.Contains(mx, my):
-		g.setDifficulty(ai.LevelNormal)
+		g.setupDifficulty = ai.LevelNormal
 	case g.btnDiffHard.Contains(mx, my):
-		g.setDifficulty(ai.LevelHard)
+		g.setupDifficulty = ai.LevelHard
 	case g.btnPickRed.Contains(mx, my):
+		g.difficulty = g.setupDifficulty
 		g.startPvEGame(core.Red)
 	case g.btnPickBlack.Contains(mx, my):
+		g.difficulty = g.setupDifficulty
 		g.startPvEGame(core.Black)
 	case g.btnPickPvP.Contains(mx, my):
 		g.startPvPGame()
 	case g.btnSetupBack.Contains(mx, my):
 		g.showSetup = false
 	}
-}
-
-func (g *Game) setDifficulty(d ai.Difficulty) {
-	g.difficulty = d
-	g.aiEngine.SetDifficulty(d)
 }
 
 func (g *Game) startPvEGame(humanSide core.Side) {
@@ -378,6 +381,7 @@ func (g *Game) startPvEGame(humanSide core.Side) {
 	g.flipped = (humanSide == core.Black)
 	g.showSetup = false
 	g.hasStartedGame = true
+	g.aiFailed = false
 	g.engine.Reset()
 	g.clearSelection()
 
@@ -396,6 +400,7 @@ func (g *Game) startPvPGame() {
 	g.flipped = false
 	g.showSetup = false
 	g.hasStartedGame = true
+	g.aiFailed = false
 	g.engine.Reset()
 	g.clearSelection()
 	g.setNotice("双人同屏对弈开始，红方先行", false)
@@ -411,6 +416,7 @@ func (g *Game) restartCurrentMode() {
 
 func (g *Game) openSetupModal() {
 	g.clearSelection()
+	g.setupDifficulty = g.difficulty
 	g.showSetup = true
 }
 
@@ -472,26 +478,39 @@ func (g *Game) pollAIResult() {
 		return
 	}
 
+	// 弹窗打开期间暂缓落子，保留已算好的结果，待“返回对局”时直接生效
+	if g.showSetup {
+		return
+	}
+
 	// 保持轻微自然停顿，避免电脑瞬间落子导致视线跟丢
 	if time.Since(g.aiStartedAt) < aiMinThinkDelay {
 		return
 	}
 
 	res := *g.pendingAIMove
+	if g.aiCancel != nil {
+		g.aiCancel()
+		g.aiCancel = nil
+	}
 	g.aiThinking = false
-	g.aiCancel = nil
 	g.aiResultCh = nil
 	g.pendingAIMove = nil
 
 	if res.err != nil {
+		if res.err != context.Canceled {
+			g.aiFailed = true
+			g.setNotice("电脑思考异常: "+res.err.Error(), true)
+		}
 		return
 	}
-	if g.showSetup || g.mode != modePvE || g.engine.Status().IsOver() || g.engine.Turn() == g.humanSide {
+	if g.mode != modePvE || g.engine.Status().IsOver() || g.engine.Turn() == g.humanSide {
 		return
 	}
 
 	moveRes, err := g.engine.ApplyMove(res.move)
 	if err != nil {
+		g.aiFailed = true
 		g.setNotice("电脑落子异常: "+err.Error(), true)
 		return
 	}
@@ -517,6 +536,7 @@ func (g *Game) handleUndo() {
 	}
 
 	g.cancelAITurn()
+	g.aiFailed = false
 
 	rec, err := g.engine.Undo()
 	if err != nil {
@@ -884,7 +904,7 @@ func (g *Game) hitBoard(mx, my int, board *core.Board) (core.Coord, bool) {
 
 	cx, cy := coordToScreenCenter(coord, g.flipped)
 	piece := board.At(coord)
-	if !piece.IsEmpty() {
+	if !piece.IsEmpty() && g.assets != nil {
 		if asset := g.assets.pieces[piece]; asset != nil {
 			if asset.HitTest(mx-(cx-asset.w/2), my-(cy-asset.h/2)) {
 				return coord, true
