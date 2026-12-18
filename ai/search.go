@@ -93,6 +93,9 @@ func (e *Engine) SetDifficulty(d Difficulty) {
 // ChooseMove 根据当前盘面、行棋方与历史走子，计算电脑的下一步最佳走法。
 // 支持通过 ctx 随时取消思考（例如玩家悔棋、新局或退出）。
 func (e *Engine) ChooseMove(ctx context.Context, board core.Board, side core.Side, history []core.MoveRecord) (core.Move, error) {
+	if err := ctx.Err(); err != nil {
+		return core.Move{}, err
+	}
 	moves := core.AllLegalMoves(&board, side)
 	if len(moves) == 0 {
 		return core.Move{}, ErrNoLegalMoves

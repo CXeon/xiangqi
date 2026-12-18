@@ -92,6 +92,13 @@ func TestPvESideSelectionAndUndoRules(t *testing.T) {
 	g.initButtons()
 	defer g.Close()
 
+	// 开局弹窗打开期间，底部全部 4 个功能按钮均应置灰禁用，避免误导点击
+	initSnap := g.engine.Snapshot()
+	g.syncButtonStates(&initSnap)
+	if g.btnUndo.enabled || g.btnFlip.enabled || g.btnResign.enabled || g.btnReset.enabled {
+		t.Fatalf("all footer buttons should be disabled while setup modal is open")
+	}
+
 	// 选择执红先行：红在下，不翻转，立即轮到玩家
 	g.startPvEGame(core.Red)
 	if g.flipped || g.humanSide != core.Red || g.showSetup {
@@ -99,6 +106,14 @@ func TestPvESideSelectionAndUndoRules(t *testing.T) {
 	}
 	if !g.isHumanTurn(g.engine.Turn()) {
 		t.Fatalf("expected human turn immediately after picking Red")
+	}
+
+	// 取消选中后底部提示应恢复为当前局面信息，而非停留在“已选中”
+	g.setNotice("已选中 炮，请选择目标落点", false)
+	s := g.engine.Snapshot()
+	g.restoreIdleNotice(&s)
+	if g.notice == "已选中 炮，请选择目标落点" {
+		t.Fatalf("notice should reset after clearing selection")
 	}
 
 	// 中途打开新局弹窗改选难度后点“返回对局”，不应修改当前对局难度

@@ -188,8 +188,11 @@ func (g *Game) Update() error {
 	if inpututil.IsKeyJustPressed(ebiten.KeyEscape) {
 		if g.showSetup && g.hasStartedGame {
 			g.showSetup = false
-		} else {
+			return nil
+		}
+		if g.selected != nil {
 			g.clearSelection()
+			g.restoreIdleNotice(&snap)
 		}
 	}
 	if !g.showSetup {
@@ -255,7 +258,10 @@ func (g *Game) Update() error {
 	// 8. 棋盘落子交互
 	coord, hit := g.hitBoard(mx, my, &snap.Board)
 	if !hit {
-		g.clearSelection()
+		if g.selected != nil {
+			g.clearSelection()
+			g.restoreIdleNotice(&snap)
+		}
 		return nil
 	}
 
@@ -265,6 +271,7 @@ func (g *Game) Update() error {
 	if !clickedPiece.IsEmpty() && clickedPiece.Side == snap.Turn {
 		if g.selected != nil && *g.selected == coord {
 			g.clearSelection()
+			g.restoreIdleNotice(&snap)
 			return nil
 		}
 		c := coord
@@ -316,9 +323,10 @@ func (g *Game) canUndo(snap *core.Snapshot) bool {
 }
 
 func (g *Game) syncButtonStates(snap *core.Snapshot) {
-	undoable := !g.showSetup && g.canUndo(snap)
-	g.btnUndo.enabled = undoable
+	g.btnUndo.enabled = !g.showSetup && g.canUndo(snap)
+	g.btnFlip.enabled = !g.showSetup
 	g.btnResign.enabled = !g.showSetup && !snap.Status.IsOver()
+	g.btnReset.enabled = !g.showSetup
 	g.btnOverlayUndo.enabled = g.canUndo(snap)
 
 	// 难度高亮态（反映弹窗内的暂选难度，不干扰当前进行中对局）
@@ -528,6 +536,33 @@ func (g *Game) setNotice(msg string, isErr bool) {
 	g.noticeIsErr = isErr
 }
 
+func (g *Game) restoreIdleNotice(snap *core.Snapshot) {
+	if snap.LastMove != nil {
+		role := snap.LastMove.Piece.Side.String()
+		if g.mode == modePvE {
+			if snap.LastMove.Piece.Side == g.humanSide {
+				role = "你 · " + role
+			} else {
+				role = "电脑 · " + role
+			}
+		}
+		msg := fmt.Sprintf("上一步：%s %s", role, snap.LastMove.Notation)
+		if !snap.LastMove.Captured.IsEmpty() {
+			msg += fmt.Sprintf("（吃%s）", snap.LastMove.Captured.Name())
+		}
+		if snap.InCheck {
+			msg += " · 将军！"
+		}
+		g.setNotice(msg, false)
+		return
+	}
+	if g.mode == modePvE {
+		g.setNotice(fmt.Sprintf("人机对弈（%s）：轮到%s走棋", g.difficulty, snap.Turn), false)
+	} else {
+		g.setNotice(fmt.Sprintf("双人同屏对弈：轮到%s走棋", snap.Turn), false)
+	}
+}
+
 func (g *Game) handleUndo() {
 	snap := g.engine.Snapshot()
 	if !g.canUndo(&snap) {
@@ -672,8 +707,13 @@ func (g *Game) drawHeader(screen *ebiten.Image, snap *core.Snapshot) {
 			if g.mode == modePvE {
 				if snap.Turn == g.humanSide {
 					statusText = fmt.Sprintf("%s走棋（你）", snap.Turn)
+				} else if g.aiFailed {
+					statusText = "电脑落子异常"
 				} else {
-					dots := strings.Repeat(".", int(time.Since(g.aiStartedAt).Milliseconds()/350)%3+1)
+					dots := "."
+					if !g.aiStartedAt.IsZero() {
+						dots = strings.Repeat(".", int(time.Since(g.aiStartedAt).Milliseconds()/350)%3+1)
+					}
 					statusText = fmt.Sprintf("电脑思考中%s", dots)
 				}
 			} else {

@@ -130,9 +130,17 @@ func TestChooseMoveContextCancel(t *testing.T) {
 	cancel()
 
 	engine := NewEngine(LevelHard)
-	_, err := engine.ChooseMove(ctx, g.Board(), g.Turn(), g.History())
-	if !errors.Is(err, context.Canceled) {
-		t.Errorf("expected context.Canceled, got %v", err)
+	if _, err := engine.ChooseMove(ctx, g.Board(), g.Turn(), g.History()); !errors.Is(err, context.Canceled) {
+		t.Errorf("expected context.Canceled on initial board, got %v", err)
+	}
+
+	// 即便当前仅剩 1 步唯一合法着法，已取消的 ctx 也应优先返回 context.Canceled
+	forced, err := core.NewGameFromFEN("3k5/9/9/9/9/9/9/9/1r7/3K5 w - - 0 1")
+	if err != nil {
+		t.Fatalf("NewGameFromFEN: %v", err)
+	}
+	if _, err := engine.ChooseMove(ctx, forced.Board(), forced.Turn(), forced.History()); !errors.Is(err, context.Canceled) {
+		t.Errorf("expected context.Canceled on single-move board, got %v", err)
 	}
 }
 
