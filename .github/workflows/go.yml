@@ -27,6 +27,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y \
+            xvfb \
             libgl1-mesa-dev libx11-dev libxcursor-dev \
             libxi-dev libxinerama-dev libxrandr-dev libxxf86vm-dev
 
@@ -34,7 +35,7 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        run: go test -v -race ./...
+        run: xvfb-run -a -s "-screen 0 1280x720x24" go test -v -race ./...
 
   build:
     name: Build (${{ matrix.target }})
